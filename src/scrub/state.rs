@@ -1,7 +1,7 @@
 //! Persistent scrub state: the fingerprint salt and the false-positive
 //! allowlist. Only salted hashes are stored — never a secret value.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 
 use anyhow::{bail, Context, Result};
@@ -63,19 +63,37 @@ impl ScrubState {
         fingerprint::hash_hex(self.salt.as_bytes(), value)
     }
 
-    /// Pre-built for the scan hot loop, which tests every hit.
-    pub fn allowed_set(&self) -> HashSet<&str> {
-        self.allow.iter().map(|s| s.as_str()).collect()
+    /// Entries too short to identify a value are left out.
+    pub fn allowed(&self) -> Allowed<'_> {
+        let mut by_short: HashMap<&str, Vec<&str>> = HashMap::new();
+        for entry in &self.allow {
+            if let Some(short) = entry.get(..fingerprint::SHORT_LEN) {
+                by_short.entry(short).or_default().push(entry);
+            }
+        }
+        Allowed(by_short)
     }
 
-    /// Accepts a full 64-hex hash or any unambiguous prefix of one as printed
-    /// in the report. Returns false when it was already allowlisted.
+    /// Accepts a full 64-hex hash or a prefix of one as printed in the report.
+    /// Returns false when an entry already covers it.
     pub fn allow_hash(&mut self, hash: &str) -> bool {
-        if self.allow.iter().any(|a| a == hash) {
+        if self.allowed().contains(hash) {
             return false;
         }
         self.allow.push(hash.to_string());
         true
+    }
+}
+
+/// The allowlist by short fingerprint, for the scan loop that tests every hit.
+pub struct Allowed<'a>(HashMap<&'a str, Vec<&'a str>>);
+
+impl Allowed<'_> {
+    /// Whether an entry is `hash` or a prefix of it.
+    pub fn contains(&self, hash: &str) -> bool {
+        self.0
+            .get(fingerprint::short(hash))
+            .is_some_and(|entries| entries.iter().any(|e| hash.starts_with(e)))
     }
 }
 
@@ -86,7 +104,7 @@ pub fn load_or_init() -> Result<ScrubState> {
 
     match fs::read_to_string(&path) {
         Ok(data) => {
-            let state: ScrubState = toml::from_str(&data).with_context(|| {
+            let mut state: ScrubState = toml::from_str(&data).with_context(|| {
                 format!(
                     "unreadable scrub state at {}. Move it aside and re-run; \
                      regenerating the salt would invalidate every fingerprint \
@@ -99,6 +117,9 @@ pub fn load_or_init() -> Result<ScrubState> {
                     "scrub state at {} has an empty salt. Move it aside and re-run.",
                     path.display()
                 );
+            }
+            for entry in &mut state.allow {
+                *entry = entry.trim().to_lowercase();
             }
             Ok(state)
         }
@@ -116,7 +137,7 @@ pub fn save(state: &ScrubState) -> Result<()> {
         return Ok(());
     };
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        paths::create_private_dir(parent)?;
     }
     let data = toml::to_string_pretty(state)?;
     atomic_write(&path, data.as_bytes(), Some(0o600))
@@ -138,9 +159,9 @@ mod tests {
         assert!(s.allow_hash(&h));
         assert!(!s.allow_hash(&h));
 
-        let allowed = s.allowed_set();
-        assert!(allowed.contains(s.fingerprint(concat!("AKIAIO", "SFODNN7EXAMPLE")).as_str()));
-        assert!(!allowed.contains(s.fingerprint(concat!("AKIAQN", "PYDW3K2LMNOPQR")).as_str()));
+        let allowed = s.allowed();
+        assert!(allowed.contains(&s.fingerprint(concat!("AKIAIO", "SFODNN7EXAMPLE"))));
+        assert!(!allowed.contains(&s.fingerprint(concat!("AKIAQN", "PYDW3K2LMNOPQR"))));
         assert!(!s.allow.iter().any(|a| a.contains("AKIA")));
     }
 
@@ -157,9 +178,50 @@ mod tests {
         let back: ScrubState = toml::from_str(&text).unwrap();
         assert_eq!(back.salt, "abc123");
         assert_eq!(back.allow.len(), 1);
-        assert!(back
-            .allowed_set()
-            .contains(back.fingerprint("value-one").as_str()));
+        assert!(back.allowed().contains(&back.fingerprint("value-one")));
+    }
+
+    #[test]
+    fn a_hand_written_allow_entry_is_normalized() {
+        crate::storage::with_scratch_home("scrub-allow-case", || {
+            let path = paths::scrub_state_file().unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "salt = \"s\"\nallow = [\" A3F91C04 \"]\n").unwrap();
+            let state = load_or_init().unwrap();
+            assert!(state.allowed().contains("a3f91c04ffff"));
+        });
+    }
+
+    #[test]
+    fn a_scrub_toml_written_by_toml_0_8_still_loads() {
+        let text = r#"salt = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+allow = [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+]
+
+[[custom]]
+id = "acme"
+pattern = 'acme_[a-z"]{8}\d'
+literals = ["acme_"]
+capture = 0
+mask_prefix = 5
+shape = false
+"#;
+        let state: ScrubState = toml::from_str(text).unwrap();
+        assert_eq!(
+            state.salt,
+            "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+        );
+        assert_eq!(
+            state.allow,
+            [
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ]
+        );
+        assert_eq!(state.custom[0].pattern, r#"acme_[a-z"]{8}\d"#);
+        assert_eq!(state.custom[0].mask_prefix, Some(5));
     }
 
     #[test]

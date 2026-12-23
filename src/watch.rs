@@ -1,16 +1,18 @@
 use std::io::Write;
-use std::str::FromStr;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use chrono::{DateTime, Local, TimeZone, Utc};
 use notify::{EventKind, RecursiveMode, Watcher};
 
 use crate::aggregate::short_model_name;
 use crate::cli::{self, Command};
 use crate::cost::PricingMap;
 use crate::exchange::ExchangeRate;
-use crate::types::Provider;
+use crate::output::printable;
+use crate::progress::Progress;
+use crate::types::UsageRecord;
 
 pub fn run(
     full: bool,
@@ -18,21 +20,21 @@ pub fn run(
     cli: &cli::Cli,
     pricing_source: &crate::pricing::PricingSource,
     currency: &str,
-    date_range: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
 ) -> Result<()> {
     let interval = Duration::from_secs(watch_interval);
-    let label = match date_range {
-        Some((from, to)) if from == to => format!("{from}"),
-        Some((from, to)) => format!("{from} — {to}"),
-        None => "All time".to_string(),
-    };
 
     // Load pricing and exchange rate once upfront
     let pricing = crate::pricing::load_pricing(pricing_source, cli.offline)?;
     let exchange = crate::exchange::load_exchange_rate(currency, cli.offline);
 
-    // Initial render
-    render(cli, &pricing, &exchange, date_range, full, &label)?;
+    // The first full render clears the screen, warning included.
+    if full {
+        render(cli, &pricing, &exchange, full)?;
+        crate::warn_unknown_names(cli);
+    } else {
+        crate::warn_unknown_names(cli);
+        render(cli, &pricing, &exchange, full)?;
+    }
 
     // Setup file watcher
     let (tx, rx) = mpsc::channel();
@@ -72,78 +74,41 @@ pub fn run(
             }
         }
 
-        render(cli, &pricing, &exchange, date_range, full, &label)?;
+        render(cli, &pricing, &exchange, full)?;
     }
 
     Ok(())
 }
 
-fn scan_and_filter(
-    cli: &cli::Cli,
-    date_range: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
-) -> Vec<crate::types::UsageRecord> {
-    let mut store = crate::storage::default_storage();
-
-    crate::providers::scan_all(
-        store.as_mut(),
-        &crate::progress::Progress::new(false),
-        cli.prune,
-    );
-
-    store.flush();
-    let all_records = store.drain_all();
-    let records = crate::dedup::dedup(all_records);
-
-    let proj_needle = cli.project.as_ref().map(|p| p.to_lowercase());
-    // Matches main.rs: three-state filter so an unknown --tool name drops all
-    // records rather than matching everything.
-    let tool_needle: Option<Result<Provider, ()>> = cli
-        .tool
-        .as_ref()
-        .map(|t| Provider::from_str(t).map_err(|_| ()));
-
-    records
-        .into_iter()
-        .filter(|r| match date_range {
-            Some((from, to)) => {
-                let date = r.timestamp.date_naive();
-                date >= from && date <= to
-            }
-            None => true,
-        })
-        .filter(|r| match &proj_needle {
-            Some(needle) => r.project.to_lowercase().contains(needle),
-            None => true,
-        })
-        .filter(|r| match tool_needle {
-            None => true,
-            Some(Ok(needle)) => r.provider == needle,
-            Some(Err(())) => false,
-        })
-        .collect()
+/// The records to show and the label of the days they cover, as of `now`.
+fn load<Tz: TimeZone>(cli: &cli::Cli, now: DateTime<Utc>, tz: &Tz) -> (Vec<UsageRecord>, String) {
+    let range = crate::date_range(cli, now, tz);
+    let since = range.map(|r| r.cutoff());
+    let records = crate::scan(cli.prune, &Progress::new(false), since);
+    let label = range.map(|r| r.label()).unwrap_or_default();
+    (crate::select(records, range, cli), label)
 }
 
 fn render(
     cli: &cli::Cli,
     pricing: &dyn PricingMap,
     exchange: &ExchangeRate,
-    date_range: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
     full: bool,
-    label: &str,
 ) -> Result<()> {
-    let records = scan_and_filter(cli, date_range);
+    let (records, label) = load(cli, Utc::now(), &Local);
 
     if full {
         render_full(&records, cli, pricing, exchange)?;
     } else {
-        render_compact(&records, pricing, exchange, label)?;
+        render_compact(&records, cli, pricing, exchange, &label)?;
     }
 
     Ok(())
 }
 
 fn render_compact(
-    records: &[crate::types::UsageRecord],
+    records: &[UsageRecord],
+    cli: &cli::Cli,
     pricing: &dyn PricingMap,
     exchange: &ExchangeRate,
     label: &str,
@@ -154,11 +119,7 @@ fn render_compact(
         return Ok(());
     }
 
-    let mode = Command::Watch {
-        full: false,
-        interval: 2,
-    };
-    let buckets = crate::aggregate::aggregate(records, &mode, pricing);
+    let buckets = crate::aggregate::aggregate(records, &cli.effective_command(), pricing);
 
     let bucket = match buckets.values().next() {
         Some(b) => b,
@@ -179,7 +140,7 @@ fn render_compact(
         .map(|d| {
             format!(
                 "{}: {}",
-                short_model_name(&d.model),
+                printable(&short_model_name(&d.model)),
                 exchange.format_cost(d.cost)
             )
         })
@@ -198,7 +159,7 @@ fn render_compact(
 }
 
 fn render_full(
-    records: &[crate::types::UsageRecord],
+    records: &[UsageRecord],
     cli: &cli::Cli,
     pricing: &dyn PricingMap,
     exchange: &ExchangeRate,
@@ -220,4 +181,77 @@ fn render_full(
     crate::output::print_table(&buckets, &columns, cli.breakdown, exchange);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::test_support::{record, same_org_registry};
+    use crate::types::Provider;
+    use chrono::{Duration, NaiveTime};
+    use clap::Parser;
+
+    #[test]
+    fn watch_and_reports_select_the_same_records() {
+        crate::storage::with_scratch_home("watch-select", || {
+            let path = crate::paths::registry_file("claude").unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, serde_json::to_vec(&same_org_registry()).unwrap()).unwrap();
+
+            let now = Utc::now();
+            let today = now.date_naive().and_time(NaiveTime::MIN).and_utc();
+            let rec = |id: &str, account, days| UsageRecord {
+                message_id: id.into(),
+                ..record(account, today + Duration::days(days))
+            };
+            let (alice, bob) = (Some("acct-a@org-1"), Some("acct-b@org-1"));
+            let records = vec![
+                rec("alice", alice, 0),
+                rec("bob", bob, 0),
+                rec("bob old", bob, -1),
+                UsageRecord {
+                    project: "Other".into(),
+                    ..rec("other", alice, 0)
+                },
+            ];
+            let codex = UsageRecord {
+                provider: Provider::Codex,
+                ..rec("codex", None, 0)
+            };
+            let mut store = crate::storage::default_storage();
+            store.insert("claude", std::path::Path::new("/s.jsonl"), 1, 1, records);
+            store.insert("codex", std::path::Path::new("/t.jsonl"), 1, 1, vec![codex]);
+            store.force_write();
+            assert!(store.flush());
+            drop(store);
+
+            let day = now.date_naive().to_string();
+            let since_today = ["--from", day.as_str()];
+            let cases: [(&[&str], &[&str]); 5] = [
+                (&[], &["alice", "bob", "other", "codex"]),
+                (&["--account", "bob"], &["bob"]),
+                (&["--project", "oth"], &["other"]),
+                (&["--tool", "codex"], &["codex"]),
+                (&["--tool", "nope"], &[]),
+            ];
+            for (filter, expected) in cases {
+                let parse = |command| {
+                    cli::Cli::parse_from([&["tku", command], &since_today[..], filter].concat())
+                };
+                let ids = |records: Vec<UsageRecord>| -> Vec<String> {
+                    records.into_iter().map(|r| r.message_id).collect()
+                };
+
+                let cli = parse("daily");
+                let range = crate::date_range(&cli, now, &Utc);
+                let since = range.map(|r| r.cutoff());
+                let scanned = crate::scan(false, &Progress::new(false), since);
+                assert_eq!(ids(crate::select(scanned, range, &cli)), expected);
+
+                let (records, label) = load(&parse("watch"), now, &Utc);
+                assert_eq!(ids(records), expected);
+                assert_eq!(label, day);
+            }
+        });
+    }
 }

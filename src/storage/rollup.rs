@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::{DateTime, Utc};
 
 use super::bitcode_store::CachedFile;
-use crate::dedup::{self, dedup_key, stable_fingerprint, Tokens};
+use crate::dedup::{self, stable_fingerprint, Tokens};
 use crate::types::{self, UsageRecord, AGG_MARKER};
 
-/// The most complete copy's tokens and the earliest timestamp over every copy of one message.
+/// What [`dedup::merge_copy`] keeps over every copy of one message, raised in read order.
 struct Peak {
     tokens: Tokens,
     timestamp: DateTime<Utc>,
+    account: Option<String>,
 }
 
 impl Peak {
@@ -17,6 +18,7 @@ impl Peak {
         Self {
             tokens: Tokens::of(r),
             timestamp: r.timestamp,
+            account: r.account_uuid.clone(),
         }
     }
 
@@ -26,11 +28,15 @@ impl Peak {
             self.tokens = tokens;
         }
         self.timestamp = self.timestamp.min(r.timestamp);
+        if self.account.is_none() {
+            self.account.clone_from(&r.account_uuid);
+        }
     }
 
     fn apply(&self, r: &mut UsageRecord) {
         self.tokens.apply(r);
         r.timestamp = self.timestamp;
+        r.account_uuid.clone_from(&self.account);
     }
 }
 
@@ -40,10 +46,6 @@ pub(crate) fn keyed(r: &UsageRecord) -> bool {
 
 pub(crate) fn fingerprint(r: &UsageRecord) -> u64 {
     stable_fingerprint(r.provider, &r.message_id, &r.request_id)
-}
-
-fn merge_key(r: &UsageRecord) -> u64 {
-    dedup_key(fingerprint(r), r.account_uuid.as_deref())
 }
 
 /// Pre-rollup entries of the files a [`rollup`] changed, oldest first; empty
@@ -66,15 +68,13 @@ fn is_candidate(key: &str, cf: &CachedFile, owners: &HashMap<u64, String>) -> bo
 /// aggregate per (session, UTC day, project, model, account, fast mode),
 /// recording the fingerprints it absorbed in `sealed`.
 ///
-/// Candidates are visited in key order and each fingerprint is sealed in one
-/// file only. Sealing is account-free, merging is not: an absorbed copy takes
-/// the tokens of the most complete copy with the same fingerprint and account
-/// (see [`dedup::merge_copy`]), and
-/// once a message is sealed its copies under other accounts are not counted (a
-/// replay is not new spend). A copy whose fingerprint is sealed in another
-/// file stays raw and unsealed, so the read-time filter hides it while that
-/// file holds the seal. Keyless records are summed into their own file's
-/// aggregates and never sealed. Other files are read, not changed.
+/// Candidates are visited in [`super::read_order`] and each fingerprint is
+/// sealed in one file only. An absorbed copy takes the tokens, timestamp and
+/// account that [`dedup::dedup`] gives the message at read time, over the
+/// copies in every file. A copy whose fingerprint is sealed in another file
+/// stays raw and unsealed, so the read-time filter hides it while that file
+/// holds the seal. Keyless records are summed into their own file's aggregates
+/// and never sealed. Other files are read, not changed.
 pub(crate) fn rollup(files: &mut HashMap<String, CachedFile>, cutoff: DateTime<Utc>) -> Undo {
     let mut candidates: Vec<String> = files
         .iter()
@@ -100,32 +100,32 @@ pub(crate) fn rollup(files: &mut HashMap<String, CachedFile>, cutoff: DateTime<U
     if candidates.is_empty() {
         return Vec::new();
     }
-    candidates.sort_unstable();
+    let order = super::read_order();
+    candidates.sort_unstable_by(|a, b| order(a, b));
     let undo: Undo = candidates
         .iter()
         .map(|k| (k.clone(), files[k].clone()))
         .collect();
 
-    let mut peaks: HashMap<u64, Peak> = HashMap::new();
     for key in &candidates {
-        let Some(cf) = files.get_mut(key) else {
-            continue;
-        };
-        cf.records = dedup::dedup(std::mem::take(&mut cf.records));
-        for r in cf.records.iter().filter(|r| keyed(r)) {
-            peaks.insert(merge_key(r), Peak::of(r));
+        if let Some(cf) = files.get_mut(key) {
+            cf.records = dedup::dedup(std::mem::take(&mut cf.records));
         }
     }
-    // Key order, so a tie between copies keeps the same one on every run.
+    let mut peaks: HashMap<u64, Peak> = HashMap::new();
     let mut keys: Vec<&String> = files.keys().collect();
-    keys.sort_unstable();
+    keys.sort_unstable_by(|a, b| order(a, b));
     for r in keys
         .into_iter()
         .flat_map(|k| &files[k].records)
         .filter(|r| keyed(r))
     {
-        if let Some(p) = peaks.get_mut(&merge_key(r)) {
-            p.raise(r);
+        let fp = fingerprint(r);
+        if wanted.contains(&fp) {
+            peaks
+                .entry(fp)
+                .and_modify(|p| p.raise(r))
+                .or_insert_with(|| Peak::of(r));
         }
     }
 
@@ -148,7 +148,7 @@ pub(crate) fn rollup(files: &mut HashMap<String, CachedFile>, cutoff: DateTime<U
                     raw.push(r);
                     continue;
                 }
-                if let Some(p) = peaks.get(&merge_key(&r)) {
+                if let Some(p) = peaks.get(&fp) {
                     p.apply(&mut r);
                 }
                 owners.insert(fp, key.clone());
@@ -488,7 +488,6 @@ mod tests {
         assert!(fs.values().all(|cf| cf.sealed.is_empty()));
     }
 
-    /// Merging is per (fingerprint, account); sealing is per fingerprint.
     #[test]
     fn the_first_file_seals_a_message_for_every_account() {
         let tagged = |acct: &str, out| UsageRecord {
@@ -502,19 +501,14 @@ mod tests {
         assert!(rolls(&mut fs, now()));
 
         let a = &fs["/a.jsonl"];
-        let by_account = |acct: &str| {
-            a.records
-                .iter()
-                .find(|r| r.account_uuid.as_deref() == Some(acct))
-                .map(|r| r.output_tokens)
-        };
-        assert_eq!(by_account("org-a"), Some(50));
-        assert_eq!(by_account("org-b"), Some(7));
+        assert_eq!(a.records.len(), 1);
+        assert_eq!(a.records[0].account_uuid.as_deref(), Some("org-a"));
+        assert_eq!(a.records[0].output_tokens, 99);
         assert_eq!(a.sealed, [fp(&tagged("org-a", 0))]);
         let b = &fs["/b.jsonl"];
         assert!(b.sealed.is_empty());
-        assert_eq!(b.records.len(), 2);
-        assert!(b.records.iter().all(|r| !r.aggregate));
+        assert_eq!(b.records.len(), 1);
+        assert!(!b.records[0].aggregate);
     }
 
     #[test]

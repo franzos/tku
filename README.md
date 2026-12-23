@@ -65,8 +65,8 @@ tku monthly --account work
 
 | Flag | Description |
 |------|-------------|
-| `--from <YYYY-MM-DD>` | Start date filter |
-| `--to <YYYY-MM-DD>` | End date filter |
+| `--from <YYYY-MM-DD>` | Start date filter (UTC days) |
+| `--to <YYYY-MM-DD>` | End date filter (UTC days) |
 | `--project <name>` | Filter by project name (substring match) |
 | `--tool <name>` | Filter by tool (claude, codex, pi, amp, opencode, gemini, droid, openclaw, kimi) |
 | `--account <name>` | Filter records to a stashed Claude account (see [Accounts](#accounts)) |
@@ -75,7 +75,7 @@ tku monthly --account work
 | `--breakdown` | Per-model breakdown within each period |
 | `--pricing-source <source>` | Pricing source: `litellm` (default), `openrouter`, `llmprices` |
 | `--currency <CODE>` | Currency for cost display (ISO 4217, e.g. `EUR`, `GBP`) |
-| `--offline` | Use cached pricing only; skips the profile API lookup on first-run account registration |
+| `--offline` | Use cached pricing only; skips the profile API lookup on first-run account registration and in `account list` / `account current` |
 | `--cli` | Suppress progress output (for scripting) |
 
 ### Columns
@@ -119,7 +119,7 @@ tku watch --full --breakdown --from 2026-02-01
 | Flag | Description |
 |------|-------------|
 | `--full` | Show full table instead of compact summary line |
-| `--interval <seconds>` | Minimum time between refreshes (default: 2) |
+| `--interval <seconds>` | Minimum time between refreshes (default: 10) |
 
 ## Model burn
 
@@ -187,10 +187,10 @@ tku plot 1w --tool claude
 | Period | Range | Buckets | Labels |
 |--------|-------|---------|--------|
 | `1m` (default) | 30 days | 30 daily | Day number, month on 1st |
-| `1w` | 7 days | 28 x 6h | Day name at midnight |
-| `1d` | 24 hours | 48 x 30min | Hour on the hour |
+| `1w` | 7 days | up to 28 x 6h | Day name at midnight |
+| `1d` | 24 hours | up to 48 x 30min | Hour on the hour |
 
-By default, buckets align to the local clock (e.g. `1d` at 08:00 shows 08:00 yesterday through now). Use `--relative` to ignore clock alignment and take the exact last N hours/days.
+By default, buckets align to the local clock, and the last one is the current one: `1d` at 08:20 starts at 09:00 yesterday, `1w` at midnight six days ago. Use `--relative` to ignore clock alignment and take the exact last N hours/days. If the terminal is too narrow for all bars, you get the newest ones, and the chart says how many. `plot` needs a terminal; it won't draw into a pipe.
 
 ## Subscription
 
@@ -221,11 +221,11 @@ Claude Pro — 45% used, resets Mar 13, 3:00pm
 └─────────────────┴───────┴─────────┴────────┴─────────┘
 ```
 
-Usage % for the current week is fetched live; previous weeks show the last captured snapshot (saved to `subscription-claude.json` in tku's data dir each time you run `tku sub`). Cost is always computed from local session records. Requires a Claude Code OAuth login (see [Accounts](#accounts) for where it lives).
+Usage % for the current week comes from the API when it's due, and is estimated from your costs in between (shown with a `~`); `--live` forces a fetch. Previous weeks show the last captured snapshot (saved to `subscription-claude.json` in tku's data dir on every fetch). Cost is always computed from local session records. Requires a Claude Code OAuth login (see [Accounts](#accounts) for where it lives).
 
 ### Multi-account overview
 
-If you have more than one Claude account stashed (see [Accounts](#accounts)), `tku sub --all` shows a single-row-per-account summary. Live usage % is fetched only for the active account - inactive accounts fall back to the last captured snapshot, since their stashed tokens may have expired and we don't want to spam the API per-account on every run.
+If you have more than one Claude account stashed (see [Accounts](#accounts)), `tku sub --all` shows a single-row-per-account summary. Live usage % is fetched for every account whose saved token hasn't expired; the others fall back to the last captured snapshot.
 
 ```
 ┌─────────────────────────────────────────┬──────────────────┬───────┬─────┬─────────────────┬────────┐
@@ -296,7 +296,7 @@ tku account rename work main
 tku account remove work
 ```
 
-`use` replaces the live login without checking whether it's saved, so run `tku account add` for a new login before switching away from it. `remove` refuses to delete the currently-active account (pass `--force` to override).
+If the live login isn't saved under any account, `use` first copies it to `<active>.previous.credentials.json` next to the stashes and prints how to get it back; if it can't write that copy, it doesn't switch. `remove` refuses to delete the currently-active account (pass `--force` to override), and it deletes the `.previous` copies along with the stash. `use`, `rename` and `remove` refuse to touch an account that's running in `tku account exec`.
 
 ```
 Accounts (claude):
@@ -347,14 +347,16 @@ Session transcripts are the exception: `projects/` inside the private dir is a s
 
 | Flag | Description |
 |------|-------------|
-| `--ephemeral` | Unique throwaway dir, deleted on exit (default reuses one dir per account). Transcripts persist regardless; only credentials and config are discarded |
+| `--ephemeral` | Unique throwaway dir, deleted on exit (default reuses one dir per account). Transcripts persist regardless; only credentials and config are discarded. If the login in it isn't saved anywhere else, the dir stays and tku prints its path |
 | `--clean` | Bare instance: skip the shared skills/plugins/agents/commands/CLAUDE.md |
 | `--copy` | Copy the shared dirs and files instead of symlinking them |
 
-**One live session per account.** `exec` refuses to run if the account is already live, whether as the active `~/.claude` login or another running `exec`. Claude's OAuth refresh tokens are single-use, so two live sessions sharing one login invalidate each other's token and brick both. To run two sessions of the same account at once, add a second login with fresh credentials (`tku account add`) as a separate stash entry.
+**One live session per account.** `exec` refuses to run if the account is already live, whether as the active `~/.claude` login or another running `exec`. Claude's OAuth refresh tokens are single-use, so two live sessions sharing one login invalidate each other's token and brick both.
+
+`SIGTERM` and `SIGHUP` are passed on to the command, and tku syncs the credentials once it's done - closing the terminal is fine. The exit code is that of the command, as with `env`: 128+n if signal n ended it, 127 if it wasn't found, 126 if it couldn't be run. If `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` is set, tku warns, because Claude Code prefers those over the account's login.
 
 A few honest caveats:
-- `SIGKILL`ing an `exec` skips the final credential sync-back, so a token rotated right before the kill lives only in the isolated session until the next launch.
+- `SIGKILL`ing an `exec` skips the final credential sync-back, so a token rotated right before the kill lives only in the isolated session until the next `exec` or `use` of that account.
 - On macOS the isolated session's credentials live in a per-session Keychain item rather than a file in the private dir. tku polls that item for token rotation, syncs rotated tokens back to the stash, and removes the item when the command exits. If the final sync fails, the item stays in place and tku prints a warning.
 
 ## Status bar integration
@@ -378,8 +380,9 @@ tku bar
 ```json
 "custom/llm": {
     "exec": "tku bar --period today --warn 50 --critical 100",
-    "interval": 5,
-    "return-type": "json"
+    "interval": 60,
+    "return-type": "json",
+    "escape": true
 }
 ```
 
@@ -408,11 +411,13 @@ atlassian-token 8b33c98f  27 site(s) in 5 file(s)
 
 Neither side of that diff carries a secret. It sweeps the surrounding context too, because secrets cluster - an `AWS_ACCESS_KEY_ID` line usually has an `AWS_SECRET_ACCESS_KEY` right after it.
 
-67 detectors run by default. Most recognize a specific vendor or format (Anthropic, OpenAI, GitHub, AWS, Google, Stripe, Twilio, Vault, JWTs, PEM keys, and so on); the rest are generic - a token assigned to a secret-shaped key name, a password in a URL, a value in an auth header. It walks decoded JSON leaves rather than raw lines, across transcripts, prompt history, file-history snapshots, the paste cache and the other providers' roots.
+67 detectors run by default. Most recognize a specific vendor or format (Anthropic, OpenAI, GitHub, AWS, Google, Stripe, Twilio, Vault, JWTs, PEM keys, and so on); the rest are generic - a token assigned to a secret-shaped key name, a password in a URL, a value in an auth header. It walks decoded JSON leaves rather than raw lines, across transcripts, prompt history, file-history snapshots, the paste cache (in `~/.claude` and in the `account exec` dirs) and the other providers' roots.
 
-Detection finds a *value*, not a site; redaction then sweeps every byte-exact occurrence of it, since one edit stores the same secret four to six times. Redactions keep the vendor prefix and add a salted fingerprint - `sk-or-v1-[REDACTED:a3f91c04]` - so one key reads the same everywhere, and two keys stay apart. The salt and the allowlist live in `~/.config/tku/scrub.toml`; it stores hashes, never values, which is why `--allow` takes a fingerprint instead of a secret you'd rather not put in your shell history.
+`~/.claude.json` is scanned and reported, but never rewritten, since Claude Code may be using it. Not scanned at all: `.credentials.json` and OpenClaw's `auth-profiles.json` (redacting those would log you out), OpenCode's `opencode.db` and other binary files, symlinks, and anything over 500 MB.
 
-Two guards keep `--apply` honest. It skips files touched in the last few minutes, so it never rewrites a live session out from under itself. And it doesn't trust its own rewrite: it re-parses the result, compares it to the original as a tree, and refuses to write unless a redaction explains every single difference - otherwise it leaves the file exactly as it was, and says so. Matches spread across more than `--max-spread` files get reported but not swept; anything that common is boilerplate like `postgres://postgres:postgres@`. Pass `--include-wide` to override.
+Detection finds a *value*, not a site; redaction then sweeps every byte-exact occurrence of it, since one edit stores the same secret four to six times. A private key is redacted from its BEGIN to its END line, and its lines also go where they show up on their own, as in patches. Redactions keep the vendor prefix and add a salted fingerprint - `sk-or-v1-[REDACTED:a3f91c04]` - so one key reads the same everywhere, and two keys stay apart. The salt and the allowlist live in `~/.config/tku/scrub.toml`; it stores hashes, never values, which is why `--allow` takes a fingerprint instead of a secret you'd rather not put in your shell history.
+
+Two guards keep `--apply` honest. It skips files touched in the last few minutes, so it never rewrites a live session out from under itself. And it doesn't trust its own rewrite: it re-parses the result, compares it to the original as a tree, and refuses to write unless a redaction explains every single difference - otherwise it leaves the file exactly as it was, says so, and exits with 1 (`--format json` lists those files under `failed_files`). Matches spread across more than `--max-spread` files get reported but not swept; anything that common is boilerplate like `postgres://postgres:postgres@`. Pass `--include-wide` to override.
 
 **Scrubbing is not rotation.** A key found here already went to a model API, and it still lives in your snapshots, your backups, and the disk blocks the rewrite merely unlinked. Rotate it - the report prints where. PII and IP detectors ship registered, but off; they're not calibrated yet.
 
@@ -432,7 +437,7 @@ These behave like the built-ins: they honour `--only`/`--skip`, show up in `--li
 
 ### Undo and inventory
 
-`--export FILE` writes every detected secret to JSON at mode 0600, pairing each value with the exact replacement it wrote into your transcripts:
+`--export FILE` writes every detected secret to JSON at mode 0600, pairing each value with the exact replacement for your transcripts. With `--apply` it's written before anything is redacted, and it never overwrites an existing file:
 
 ```json
 {"detector": "openrouter-key", "fingerprint": "a3f91c04",
@@ -450,7 +455,7 @@ tku caches parsed session data so repeated runs skip unchanged files. Two backen
 
 The cache is also the only long-term record of your usage. Coding tools delete their own transcripts — Claude Code drops sessions older than `cleanupPeriodDays` (30 by default) — so cached records routinely outlive the file they came from. Nothing removes them on its own: a source file disappearing leaves its records in place, and an unreadable or unrecognized cache file is renamed to `*.quarantine-<timestamp>` rather than overwritten.
 
-Only `--prune` deletes records, explicitly and permanently. Session files untouched for `rollup_after_days` (180 by default) are collapsed into one record per session, day, project, model and account, which keeps startup time roughly flat as history grows. Day-level totals and costs are unaffected; intra-day detail is not, so `model-burn` active-time figures for that older history are approximate. A message copied into several files (resumed or forked sessions, subagent copies) is counted once. `cache_max_bytes` is the backstop: past it, tku rolls up files older than 180, 90, and finally 30 days, and a cache still over the ceiling after that is written as is, with a warning. Every run warns once the cache passes 85% of the ceiling.
+Only `--prune` deletes records, explicitly and permanently. Session files untouched for `rollup_after_days` (180 by default) are collapsed into one record per session, day, project, model and account, which keeps startup time roughly flat as history grows. Day-level totals and costs are unaffected; intra-day detail is not, so `model-burn` active-time figures for that older history are approximate. A message copied into several files (resumed or forked sessions, subagent copies) is counted once, also when the copies belong to different accounts; the copy from an `account exec` transcript decides the account then. `cache_max_bytes` is the backstop: past it, tku rolls up files older than 180, 90, and finally 30 days, and a cache still over the ceiling after that is written as is, with a warning. Every run warns once the cache passes 85% of the ceiling.
 
 Claude Code writes one line per content block of a reply, and only the last carries the final output count. tku keeps the most complete copy of each message.
 
@@ -538,7 +543,7 @@ rollup_after_days = 180      # collapse session files older than this into daily
 ephemeral = false            # default dir mode for `account exec` (see Accounts)
 ```
 
-All keys are optional. CLI flags (`--pricing-source`, `--currency`) override config file values.
+All keys are optional. CLI flags (`--pricing-source`, `--currency`) override config file values. `rollup_after_days` takes 1 to 36500. If the file is there but can't be read or parsed, tku warns and doesn't roll up or compact anything in that run.
 
 ## Pricing
 
@@ -550,7 +555,7 @@ Three pricing sources are available:
 | `openrouter` | [OpenRouter](https://openrouter.ai) API pricing |
 | `llmprices` | [LLM Prices](https://llm-prices.com) aggregated pricing |
 
-Pricing data is cached for 24 hours at `~/.cache/tku/pricing-<source>.json`. Use `--offline` to skip the fetch and rely on the cached file.
+Pricing data is cached for 24 hours at `~/.cache/tku/pricing-<source>.json`. If the fetch fails, tku warns and uses the cached file, however old. Use `--offline` to skip the fetch and rely on the cached file. Where a source has no price for cached tokens, they're charged at the input rate.
 
 ## Currency
 
@@ -563,11 +568,11 @@ Claude Code is the first-class citizen here - it's what I use daily and what get
 Currently supported:
 
 - **Claude Code** - scans `~/.claude/projects/**/*.jsonl` and `~/.config/claude/projects/**/*.jsonl`
-- **OpenAI Codex CLI** - scans `~/.codex/sessions/**/*.jsonl` (override with `CODEX_HOME`)
+- **OpenAI Codex CLI** - scans `~/.codex/sessions/**/*.jsonl` and `~/.config/codex/sessions/**/*.jsonl` (override with `CODEX_HOME`)
 - **Pi-agent** - scans `~/.pi/agent/sessions/**/*.jsonl` (override with `PI_AGENT_DIR`)
 - **Amp** - scans `~/.local/share/amp/threads/**/*.json` (override with `AMP_DATA_DIR`)
 - **OpenCode** - scans `~/.local/share/opencode/storage/message/**/*.json` (override with `OPENCODE_DATA_DIR`); SQLite (`opencode.db`) with `--features sqlite`
-- **Gemini CLI** - scans `~/.gemini/tmp/*/chats/session-*.json` (override with `GEMINI_HOME`)
+- **Gemini CLI** - scans `~/.gemini/tmp/*/chats/session-*.json` (override with `GEMINI_HOME`); the `.jsonl` sessions current versions write aren't read
 - **Droid (Factory)** - scans `~/.factory/sessions/*.settings.json` (override with `FACTORY_HOME`)
 - **OpenClaw** - scans `~/.openclaw/agents/**/*.jsonl` (+ legacy: clawdbot, moltbot, moldbot)
 - **Kimi CLI** - scans `~/.kimi/sessions/**/wire.jsonl` (override with `KIMI_HOME`)
@@ -575,6 +580,8 @@ Currently supported:
 The provider architecture is designed so adding a new provider is a single file in `src/providers/`.
 
 ## Building
+
+Needs Rust 1.89 or later.
 
 ```bash
 # Default (bitcode backend)

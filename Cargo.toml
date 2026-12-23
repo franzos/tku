@@ -2,6 +2,8 @@
 name = "tku"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.89"
+resolver = "3"
 authors = ["Franz Geffke <mail@gofranz.com>"]
 license = "GPL-3.0-only"
 description = "Track and analyze LLM token usage across providers"
@@ -27,22 +29,22 @@ aho-corasick = "1"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-comfy-table = "7"
+comfy-table = "8"
 directories = "6"
 # 0.2, not 0.3: ring already builds 0.2, so this unifies instead of adding a crate.
 getrandom = { version = "0.2", features = ["std"] }
 regex = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 bitcode = { version = "0.6", features = ["derive", "serde"] }
-rusqlite = { version = "0.38", features = ["bundled"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rayon = "1"
-toml = "0.8"
+toml = "1"
 notify = "8"
-ureq = { version = "3", features = ["rustls"] }
-ratatui = "0.30"
-crossterm = "0.29"
+# 3.6 switches the TLS backend from ring to aws-lc, which adds a C build.
+ureq = { version = "~3.5.2", features = ["rustls"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 walkdir = "2"
 
 [target.'cfg(unix)'.dependencies]

@@ -6,6 +6,7 @@ use chrono::{Duration, Utc};
 
 use super::{format, legacy, rollup, Storage};
 use crate::atomic_write::atomic_write;
+use crate::lock::FileLock;
 use crate::paths;
 use crate::types::{self, Provider, UsageRecord};
 
@@ -38,7 +39,7 @@ pub(crate) const STORE_LOCK_WAIT: std::time::Duration = std::time::Duration::fro
 /// make `flush` write, since the next run re-parses it from source anyway.
 const LIVE_WINDOW_SECS: i64 = 300;
 
-/// One file per provider: `~/.cache/tku/{provider}.bin`
+/// One file per provider: `{provider}.bin` in the data dir.
 ///
 /// Each provider's data is loaded/flushed independently so adding
 /// a new provider doesn't affect existing ones' deserialization cost.
@@ -100,6 +101,8 @@ impl ProviderCache {
 pub(crate) struct Changes {
     /// Keys inserted, or the targets of a path remap.
     touched: HashSet<String>,
+    /// Keys whose last parse was empty: only their mtime and size are this process's.
+    restamped: HashSet<String>,
     /// Keys pruned, or the sources of a path remap.
     removed: HashSet<String>,
     rekeys: Vec<Rekey>,
@@ -187,16 +190,22 @@ impl BitcodeStorage {
     ) {
         let pc = self.provider_cache(provider);
         let key = file_path.to_string_lossy().to_string();
-        pc.changes.touch(&key);
-        pc.files.insert(
-            key,
-            CachedFile {
-                mtime_secs: mtime,
-                size,
-                records: crate::dedup::dedup(records),
-                sealed,
-            },
-        );
+        let mut cf = CachedFile {
+            mtime_secs: mtime,
+            size,
+            records: crate::dedup::dedup(records),
+            sealed,
+        };
+        if cf.records.is_empty() {
+            pc.changes.restamped.insert(key.clone());
+            if let Some(old) = pc.files.remove(&key).filter(|old| !old.records.is_empty()) {
+                cf.records = old.records;
+                cf.sealed = old.sealed;
+            }
+        } else {
+            pc.changes.touch(&key);
+        }
+        pc.files.insert(key, cf);
         pc.dirty = true;
         if Utc::now().timestamp() - mtime > LIVE_WINDOW_SECS {
             pc.needs_write = true;
@@ -324,7 +333,9 @@ fn write_legacy(mem_legacy: bool, disk: Option<&ProviderCache>) -> bool {
 /// Removed keys are never taken from disk. A touched key keeps the in-memory
 /// entry unless the on-disk `mtime_secs` is newer. Every other key on disk
 /// replaces the in-memory entry, so another process's compaction or dedup
-/// survives; keys only in memory are kept. Recorded rekeys are replayed on
+/// survives; keys only in memory are kept. An entry without records never
+/// replaces one with records, and a restamped key gives the on-disk entry its
+/// `mtime_secs` and `size` unless the on-disk ones are newer. Recorded rekeys are replayed on
 /// entries taken from disk. With empty `changes`, `disk` wins every key it has.
 pub(crate) fn merge_from_disk(mem: &mut ProviderCache, disk: ProviderCache, changes: &Changes) {
     let disk_keys: HashSet<String> = disk.files.keys().cloned().collect();
@@ -346,13 +357,20 @@ pub(crate) fn merge_from_disk(mem: &mut ProviderCache, disk: ProviderCache, chan
         if changes.removed.contains(&key) {
             continue;
         }
-        if changes.touched.contains(&key)
-            && mem
-                .files
-                .get(&key)
-                .is_some_and(|m| m.mtime_secs >= cf.mtime_secs)
-        {
-            continue;
+        if let Some(m) = mem.files.get(&key) {
+            let newer = m.mtime_secs >= cf.mtime_secs;
+            let keep = match (m.records.is_empty(), cf.records.is_empty()) {
+                (false, true) => true,
+                (true, false) => false,
+                _ => newer && changes.touched.contains(&key),
+            };
+            if keep {
+                continue;
+            }
+            if newer && changes.restamped.contains(&key) {
+                cf.mtime_secs = m.mtime_secs;
+                cf.size = m.size;
+            }
         }
         mem.files.insert(key, cf);
     }
@@ -447,11 +465,12 @@ fn serialize(pc: &ProviderCache, provider: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Append `pc`'s records to `out` in sorted key order, dropping raw copies of
-/// messages sealed in a different file.
+/// Append `pc`'s records to `out` in [`super::read_order`], dropping raw copies
+/// of messages sealed in a different file.
 fn drain_sorted(pc: ProviderCache, out: &mut Vec<UsageRecord>) {
     let mut files: Vec<(String, CachedFile)> = pc.files.into_iter().collect();
-    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let order = super::read_order();
+    files.sort_unstable_by(|a, b| order(&a.0, &b.0));
     let sealed_in: HashMap<u64, usize> = files
         .iter()
         .enumerate()
@@ -483,7 +502,7 @@ pub(crate) fn human(bytes: u64) -> String {
 
 /// Take the store lock beside `path`, waiting up to [`STORE_LOCK_WAIT`].
 /// `None` (after a warning) when it could not be taken.
-pub(crate) fn lock_store(path: &Path, provider: &str) -> Option<StoreLock> {
+pub(crate) fn lock_store(path: &Path, provider: &str) -> Option<FileLock> {
     match try_lock_store(path, STORE_LOCK_WAIT) {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => {
@@ -508,58 +527,11 @@ pub(crate) fn lock_store(path: &Path, provider: &str) -> Option<StoreLock> {
 pub(crate) fn try_lock_store(
     path: &Path,
     wait: std::time::Duration,
-) -> std::io::Result<Option<StoreLock>> {
+) -> std::io::Result<Option<FileLock>> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other("store path has no parent"))?;
-    fs::create_dir_all(dir)?;
-    StoreLock::acquire_wait(&dir.join(".store.lock"), wait)
-}
-
-/// `flock` on the store's lock file, released by the kernel when the file is
-/// closed, including on crash, so a dead holder never leaves it stale.
-pub(crate) struct StoreLock {
-    _file: fs::File,
-}
-
-impl StoreLock {
-    /// `Ok(None)` when another process still holds it after `wait`.
-    fn acquire_wait(path: &Path, wait: std::time::Duration) -> std::io::Result<Option<Self>> {
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let file = opts.open(path)?;
-        let started = std::time::Instant::now();
-        loop {
-            if try_flock(&file)? {
-                return Ok(Some(Self { _file: file }));
-            }
-            if started.elapsed() >= wait {
-                return Ok(None);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-}
-
-#[cfg(unix)]
-fn try_flock(file: &fs::File) -> std::io::Result<bool> {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: `flock` only operates on the descriptor, which `file` keeps open.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(true);
-    }
-    let e = std::io::Error::last_os_error();
-    match e.raw_os_error() {
-        Some(libc::EWOULDBLOCK) | Some(libc::EINTR) => Ok(false),
-        _ => Err(e),
-    }
-}
-
-#[cfg(not(unix))]
-fn try_flock(_file: &fs::File) -> std::io::Result<bool> {
-    Ok(true)
+    FileLock::acquire_wait(&dir.join(".store.lock"), wait, |_| {})
 }
 
 impl Storage for BitcodeStorage {
@@ -582,26 +554,18 @@ impl Storage for BitcodeStorage {
         self.insert_sealed(provider, file_path, mtime, size, records, Vec::new());
     }
 
-    fn prune(&mut self, provider: &str, existing: &[PathBuf]) {
+    fn prune(&mut self, provider: &str) {
         let pc = self.provider_cache(provider);
-        let known: HashSet<String> = existing
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
         let before = pc.files.len();
-        let dropped: usize = pc
-            .files
-            .iter()
-            .filter(|(k, _)| !known.contains(*k))
-            .map(|(_, cf)| cf.records.len())
-            .sum();
+        let mut dropped = 0;
         let changes = &mut pc.changes;
-        pc.files.retain(|k, _| {
-            let keep = known.contains(k);
-            if !keep {
+        pc.files.retain(|k, cf| {
+            let gone = super::source_is_gone(k);
+            if gone {
                 changes.remove(k);
+                dropped += cf.records.len();
             }
-            keep
+            !gone
         });
         if pc.files.len() != before {
             eprintln!(
@@ -1004,6 +968,13 @@ mod tests {
         storage.insert("claude", Path::new(key), mtime, 0, records);
     }
 
+    /// The path of a source file that exists on disk.
+    fn existing_source(name: &str) -> String {
+        let path = PathBuf::from(std::env::var_os("TKU_HOME").unwrap()).join(name);
+        fs::write(&path, "").unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
     fn sorted_keys(storage: &mut BitcodeStorage) -> Vec<String> {
         let mut keys: Vec<String> = storage
             .provider_cache("claude")
@@ -1013,22 +984,6 @@ mod tests {
             .collect();
         keys.sort_unstable();
         keys
-    }
-
-    #[test]
-    fn store_lock_excludes_a_second_holder_until_dropped() {
-        let dir = std::env::temp_dir().join(format!("tku-store-lock-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(".store.lock");
-        let wait = std::time::Duration::ZERO;
-
-        let first = StoreLock::acquire_wait(&path, wait).unwrap();
-        assert!(first.is_some());
-        assert!(StoreLock::acquire_wait(&path, wait).unwrap().is_none());
-        drop(first);
-        assert!(StoreLock::acquire_wait(&path, wait).unwrap().is_some());
-
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1058,6 +1013,8 @@ mod tests {
     #[test]
     fn flush_does_not_resurrect_a_pruned_key() {
         super::super::with_scratch_home("bitcode-merge-prune", || {
+            let kept = existing_source("kept.jsonl");
+            let new = existing_source("new.jsonl");
             let mut seed = loaded();
             insert_at(
                 &mut seed,
@@ -1067,7 +1024,7 @@ mod tests {
             );
             insert_at(
                 &mut seed,
-                "/kept.jsonl",
+                &kept,
                 1,
                 vec![rec("2020-01-01T01:00:00Z", "opus", 2)],
             );
@@ -1077,15 +1034,15 @@ mod tests {
             let mut b = loaded();
             insert_at(
                 &mut b,
-                "/new.jsonl",
+                &new,
                 1,
                 vec![rec("2020-01-01T01:00:00Z", "opus", 3)],
             );
             assert!(b.flush());
-            a.prune("claude", &[PathBuf::from("/kept.jsonl")]);
+            a.prune("claude");
             assert!(a.flush());
 
-            assert_eq!(sorted_keys(&mut loaded()), ["/kept.jsonl", "/new.jsonl"]);
+            assert_eq!(sorted_keys(&mut loaded()), [kept, new]);
         });
     }
 
@@ -2080,9 +2037,98 @@ mod tests {
         });
     }
 
-    /// `/a` and `/b`, both old and sharing `shared`, flushed once: `/a` seals
-    /// it and `/b` keeps a raw copy.
-    fn shared_and_rolled() -> UsageRecord {
+    #[test]
+    fn an_empty_parse_keeps_aggregates_and_seals() {
+        super::super::with_scratch_home("bitcode-empty-parse", || {
+            let m1 = msg("m1", "2020-01-01T01:00:00Z", 10);
+            let mut storage = loaded();
+            insert_at(&mut storage, "/s.jsonl", 1, vec![m1.clone()]);
+            assert!(storage.flush());
+
+            let mut storage = loaded();
+            let check = |storage: &mut BitcodeStorage| {
+                let cf = &storage.provider_cache("claude").files["/s.jsonl"];
+                assert_eq!((cf.mtime_secs, cf.size), (2, 7));
+                assert_eq!(cf.sealed, [sealed_fp(&m1)]);
+                assert_eq!(cf.records.len(), 1);
+                assert!(cf.records[0].aggregate);
+                assert_eq!(cf.records[0].output_tokens, 10);
+            };
+            storage.insert("claude", Path::new("/s.jsonl"), 2, 7, Vec::new());
+            check(&mut storage);
+            assert!(storage.flush());
+            check(&mut loaded());
+        });
+    }
+
+    #[test]
+    fn an_empty_entry_never_wins_a_merge() {
+        let full = || {
+            rolled(file(vec![
+                rec("2020-01-01T01:00:00Z", "opus", 1),
+                rec("2020-01-01T02:00:00Z", "opus", 2),
+            ]))
+        };
+        let cache = |mtime_secs, cf: CachedFile| ProviderCache {
+            files: HashMap::from([("/k".to_string(), CachedFile { mtime_secs, ..cf })]),
+            ..ProviderCache::default()
+        };
+        for touched in [false, true] {
+            for (mem_mtime, disk_mtime) in [(1, 2), (2, 2), (2, 1)] {
+                for mem_is_empty in [false, true] {
+                    let (mem, disk) = if mem_is_empty {
+                        (file(vec![]), full())
+                    } else {
+                        (full(), file(vec![]))
+                    };
+                    let mut mem = cache(mem_mtime, mem);
+                    let changes = if touched {
+                        Changes::touching_all(&mem)
+                    } else {
+                        Changes::default()
+                    };
+                    merge_from_disk(&mut mem, cache(disk_mtime, disk), &changes);
+
+                    let case = format!(
+                        "touched {touched}, mtimes {mem_mtime}/{disk_mtime}, memory empty {mem_is_empty}"
+                    );
+                    let cf = &mem.files["/k"];
+                    assert_eq!(cf.records, full().records, "{case}");
+                    assert_eq!(cf.sealed, full().sealed, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_parse_does_not_undo_another_instances_write() {
+        super::super::with_scratch_home("bitcode-empty-parse-merge", || {
+            let now = Utc::now().to_rfc3339();
+            let mut seed = loaded();
+            insert_at(&mut seed, "/s.jsonl", 1, vec![msg("m1", &now, 1)]);
+            assert!(seed.flush());
+
+            let mut a = loaded();
+            let mut b = loaded();
+            insert_at(
+                &mut b,
+                "/s.jsonl",
+                2,
+                vec![msg("m1", &now, 1), msg("m2", &now, 2)],
+            );
+            assert!(b.flush());
+            insert_at(&mut a, "/s.jsonl", 3, Vec::new());
+            assert!(a.flush());
+
+            let mut c = loaded();
+            assert_eq!(c.provider_cache("claude").files["/s.jsonl"].mtime_secs, 3);
+            assert_eq!(total_output(&records_of(&mut c, "/s.jsonl")), 3);
+        });
+    }
+
+    /// `/a.jsonl` and `b`, both old and sharing `shared`, flushed once: `/a.jsonl`
+    /// seals it and `b` keeps a raw copy.
+    fn shared_and_rolled(b: &str) -> UsageRecord {
         let shared = msg("shared", "2020-01-01T01:00:00Z", 100);
         let mut storage = loaded();
         insert_at(
@@ -2093,7 +2139,7 @@ mod tests {
         );
         insert_at(
             &mut storage,
-            "/b.jsonl",
+            b,
             1,
             vec![shared.clone(), msg("b", "2020-01-01T03:00:00Z", 2)],
         );
@@ -2101,7 +2147,7 @@ mod tests {
         let mut c = loaded();
         let files = &c.provider_cache("claude").files;
         assert!(files["/a.jsonl"].sealed.contains(&sealed_fp(&shared)));
-        assert!(files["/b.jsonl"].records.iter().any(|r| !r.aggregate));
+        assert!(files[b].records.iter().any(|r| !r.aggregate));
         assert_eq!(total_output(&report(c)), 103);
         shared
     }
@@ -2121,14 +2167,15 @@ mod tests {
     #[test]
     fn pruning_the_sealing_file_brings_back_the_other_copy_once() {
         super::super::with_scratch_home("bitcode-rollup-prune-owner", || {
-            let shared = shared_and_rolled();
+            let kept = existing_source("b.jsonl");
+            let shared = shared_and_rolled(&kept);
             let mut storage = loaded();
-            storage.prune("claude", &[PathBuf::from("/b.jsonl")]);
+            storage.prune("claude");
             assert!(storage.flush());
 
             let mut c = loaded();
-            assert_eq!(owners_of(&mut c, sealed_fp(&shared)), ["/b.jsonl"]);
-            assert!(c.provider_cache("claude").files["/b.jsonl"]
+            assert_eq!(owners_of(&mut c, sealed_fp(&shared)), [kept.as_str()]);
+            assert!(c.provider_cache("claude").files[&kept]
                 .records
                 .iter()
                 .all(|r| r.aggregate));
@@ -2140,7 +2187,7 @@ mod tests {
     fn re_parsing_the_sealing_file_still_counts_the_message_once() {
         for extra in ["2020-01-01T04:00:00Z".to_string(), Utc::now().to_rfc3339()] {
             super::super::with_scratch_home("bitcode-rollup-reparse-owner", || {
-                let shared = shared_and_rolled();
+                let shared = shared_and_rolled("/b.jsonl");
                 let mut storage = loaded();
                 insert_at(
                     &mut storage,
@@ -2209,11 +2256,11 @@ mod tests {
         )
     }
 
-    fn seeded() -> (Vec<u8>, std::time::SystemTime) {
+    fn seeded(old: &str) -> (Vec<u8>, std::time::SystemTime) {
         let mut seed = loaded();
         insert_at(
             &mut seed,
-            "/old.jsonl",
+            old,
             1,
             vec![tagged("2020-01-01T01:00:00Z", 1, Some("old"))],
         );
@@ -2230,7 +2277,7 @@ mod tests {
     #[test]
     fn live_only_inserts_leave_the_store_untouched_until_forced() {
         super::super::with_scratch_home("bitcode-skip-live", || {
-            let before = seeded();
+            let before = seeded("/old.jsonl");
             let mut a = loaded();
             let now = Utc::now().timestamp();
             insert_at(
@@ -2261,7 +2308,7 @@ mod tests {
     #[test]
     fn a_non_live_insert_writes() {
         super::super::with_scratch_home("bitcode-skip-live-old", || {
-            seeded();
+            seeded("/old.jsonl");
             let mut a = loaded();
             let now = Utc::now().timestamp();
             insert_at(
@@ -2287,22 +2334,23 @@ mod tests {
     #[test]
     fn prune_and_rekey_write_without_a_non_live_insert() {
         super::super::with_scratch_home("bitcode-skip-live-prune", || {
-            seeded();
+            let kept = existing_source("old.jsonl");
+            seeded(&kept);
             let mut a = loaded();
-            a.prune("claude", &[PathBuf::from("/old.jsonl")]);
+            a.prune("claude");
             assert!(a.flush());
-            assert_eq!(sorted_keys(&mut loaded()), ["/old.jsonl"]);
+            assert_eq!(sorted_keys(&mut loaded()), [kept.as_str()]);
 
             let before = store_state();
             let mut b = loaded();
-            b.prune("claude", &[PathBuf::from("/old.jsonl")]);
+            b.prune("claude");
             assert!(b.flush());
             assert!(store_state() == before);
 
             let mut c = loaded();
             c.rekey_account("old", "new", None, None);
             assert!(c.flush());
-            let r = records_of(&mut loaded(), "/old.jsonl");
+            let r = records_of(&mut loaded(), &kept);
             assert_eq!(r[0].account_uuid.as_deref(), Some("new"));
         });
     }

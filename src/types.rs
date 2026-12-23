@@ -1,14 +1,10 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 
 /// Which LLM tool a [`UsageRecord`] came from.
 ///
-/// Stored on disk as a lowercase string (via `serde(rename_all = "lowercase")`)
-/// so JSON output and the sqlite `provider` TEXT column stay byte-identical
-/// to the previous `provider: String` representation. The bitcode cache
-/// re-serializes through the same serde path.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// [`Provider::as_str`] is the form in file names, JSON output and the sqlite
+/// `provider` column.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Provider {
     Claude,
     Codex,
@@ -78,7 +74,7 @@ impl std::str::FromStr for Provider {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct UsageRecord {
     pub provider: Provider,
@@ -95,11 +91,9 @@ pub struct UsageRecord {
     /// which Anthropic prices at 2x base input against 1.25x for 5 minutes.
     /// The flat total stays authoritative; the 5-minute figure is derived as
     /// `total - this` at cost time so the two can never disagree.
-    #[serde(default)]
     pub cache_creation_1h_input_tokens: u64,
     pub cache_read_input_tokens: u64,
     /// Fast mode, priced at a flat 2x on every token class.
-    #[serde(default)]
     pub fast_mode: bool,
     /// Id of the registered Claude account that produced this record (see
     /// `accounts::Account::id`), assigned at scan time. None for
@@ -107,11 +101,8 @@ pub struct UsageRecord {
     /// or when credentials weren't readable during the scan. Filtering and
     /// per-account subscription views fall back to the timestamp-based
     /// switch log when this is None.
-    #[serde(default)]
     pub account_uuid: Option<String>,
     /// A rollup of several messages, whose `message_id` is [`aggregate_id`].
-    /// Skipped by serde so the legacy positional bitcode shape is unchanged.
-    #[serde(skip)]
     pub aggregate: bool,
 }
 

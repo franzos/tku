@@ -2,22 +2,10 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
-use crate::cost::ModelPricing;
+use super::price;
+use crate::cost::{resolve_cache_creation_1h_cost, ModelPricing};
 
-const LLMPRICES_URL: &str = "https://www.llm-prices.com/current-v1.json";
-
-const MAX_RESPONSE_BYTES: u64 = 50 * 1024 * 1024; // 50 MB
-
-pub fn fetch_llmprices_json() -> Result<String> {
-    let body = crate::http::agent()
-        .get(LLMPRICES_URL)
-        .call()?
-        .body_mut()
-        .with_config()
-        .limit(MAX_RESPONSE_BYTES)
-        .read_to_string()?;
-    Ok(body)
-}
+pub const URL: &str = "https://www.llm-prices.com/current-v1.json";
 
 pub fn parse_llmprices_json(data: &str) -> Result<HashMap<String, ModelPricing>> {
     let root: serde_json::Value = serde_json::from_str(data)?;
@@ -33,28 +21,29 @@ pub fn parse_llmprices_json(data: &str) -> Result<HashMap<String, ModelPricing>>
         };
 
         // Prices are per million tokens
-        let input_per_m = entry.get("input").and_then(|v| v.as_f64());
-        let output_per_m = entry.get("output").and_then(|v| v.as_f64());
+        let per_token = |v| price(v).map(|p| p / 1_000_000.0);
 
-        let Some(input_per_m) = input_per_m else {
+        let Some(input) = per_token(entry.get("input")) else {
             continue;
         };
-        let Some(output_per_m) = output_per_m else {
+        let Some(output) = per_token(entry.get("output")) else {
             continue;
         };
 
-        let cache_read = entry
-            .get("input_cached")
-            .and_then(|v| v.as_f64())
-            .map(|v| v / 1_000_000.0);
+        // Cache-write prices are keyed by lifetime: Anthropic has 5m and 1h, OpenAI 30m by default.
+        let cache_write = |ttl| per_token(entry.get("cache_write").and_then(|w| w.get(ttl)));
+        let cache_creation = cache_write("5m").or_else(|| cache_write("30m"));
 
         let mp = ModelPricing {
-            input_cost_per_token: input_per_m / 1_000_000.0,
-            output_cost_per_token: output_per_m / 1_000_000.0,
-            cache_read_input_token_cost: cache_read,
-            cache_creation_input_token_cost: None,
-            // No cache-write rate at all here, so no 1-hour rate to derive from.
-            cache_creation_1h_input_token_cost: None,
+            input_cost_per_token: input,
+            output_cost_per_token: output,
+            cache_read_input_token_cost: per_token(entry.get("input_cached")),
+            cache_creation_input_token_cost: cache_creation,
+            cache_creation_1h_input_token_cost: resolve_cache_creation_1h_cost(
+                input,
+                cache_creation,
+                cache_write("1h"),
+            ),
             supports_fast_mode: false,
         };
 
@@ -62,4 +51,23 @@ pub fn parse_llmprices_json(data: &str) -> Result<HashMap<String, ModelPricing>>
     }
 
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_writes_are_read_per_lifetime() {
+        let data = r#"{"prices": [
+            {"id": "claude", "input": 4, "output": 20, "cache_write": {"5m": 5, "1h": 9}},
+            {"id": "gpt", "input": 2, "output": 10, "cache_write": {"30m": 2.5, "12h": 5}},
+            {"id": "none", "input": 2, "output": 10}
+        ]}"#;
+        let map = parse_llmprices_json(data).unwrap();
+        assert_eq!(map["claude"].cache_creation_input_token_cost, Some(5e-6));
+        assert_eq!(map["claude"].cache_creation_1h_input_token_cost, Some(9e-6));
+        assert_eq!(map["gpt"].cache_creation_input_token_cost, Some(2.5e-6));
+        assert_eq!(map["none"].cache_creation_input_token_cost, None);
+    }
 }

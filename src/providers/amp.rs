@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 
 use super::{
-    compute_provider_roots, discover_and_parse_with, discover_files, HomeFallback,
+    compute_provider_roots, discover_and_parse_with, discover_files, read_json, HomeFallback,
     Provider as ProviderDriver, XdgBase,
 };
 use crate::storage::Storage;
@@ -46,16 +46,8 @@ fn compute_roots() -> Vec<PathBuf> {
     )
 }
 
-fn parse_json_file(path: &Path) -> Vec<UsageRecord> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-
-    let parsed: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
+fn parse_json_file(path: &Path) -> Option<Vec<UsageRecord>> {
+    let parsed: serde_json::Value = read_json(path)??;
 
     let thread_id = parsed
         .get("id")
@@ -73,7 +65,7 @@ fn parse_json_file(path: &Path) -> Vec<UsageRecord> {
         .and_then(|e| e.as_array())
     {
         Some(e) => e,
-        None => return Vec::new(),
+        None => return Some(Vec::new()),
     };
 
     let mut records = Vec::new();
@@ -84,7 +76,7 @@ fn parse_json_file(path: &Path) -> Vec<UsageRecord> {
         }
     }
 
-    records
+    Some(records)
 }
 
 /// Map messageId (number) -> (cacheCreationInputTokens, cacheReadInputTokens)

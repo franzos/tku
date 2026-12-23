@@ -1,11 +1,10 @@
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeZone, Utc};
 
 use super::{
-    compute_provider_roots, discover_and_parse_with, discover_files, HomeFallback,
-    Provider as ProviderDriver, XdgBase,
+    compute_provider_roots, discover_and_parse_with, discover_files, parse_jsonl_lines,
+    HomeFallback, Provider as ProviderDriver, XdgBase,
 };
 use crate::storage::Storage;
 use crate::types::{Provider, UsageRecord};
@@ -19,6 +18,14 @@ impl ProviderDriver for OpenClawProvider {
 
     fn root_dirs(&self) -> Vec<PathBuf> {
         compute_roots()
+    }
+
+    /// Only `.jsonl`: `auth-profiles.json` beside the sessions holds live logins.
+    fn scrub_targets(&self) -> Vec<crate::scrub::ScrubTarget> {
+        compute_roots()
+            .into_iter()
+            .map(|root| crate::scrub::ScrubTarget::jsonl(root, "transcripts"))
+            .collect()
     }
 
     fn discover_and_parse(
@@ -87,46 +94,26 @@ fn project_from_path(path: &Path) -> String {
 
 /// Stateful JSONL parser: track model via model_change entries,
 /// extract tokens from assistant message entries.
-fn parse_jsonl_file(path: &Path, session_id: &str, project: &str) -> Vec<UsageRecord> {
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
-    };
-
-    let reader = BufReader::new(file);
-    let mut records = Vec::new();
+fn parse_jsonl_file(path: &Path, session_id: &str, project: &str) -> Option<Vec<UsageRecord>> {
     let mut current_model = String::from("unknown");
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-
+    parse_jsonl_lines(path, |line: &str| {
         if line.contains("\"model_change\"") {
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line) {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(line) {
                 if let Some(model) = parsed.get("model").and_then(|v| v.as_str()) {
                     current_model = model.to_string();
                 }
             }
-            continue;
+            return None;
         }
 
         if !line.contains("\"message\"") || !line.contains("\"assistant\"") {
-            continue;
+            return None;
         }
 
-        let parsed: serde_json::Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        if let Some(record) = extract_message(&parsed, session_id, project, &current_model) {
-            records.push(record);
-        }
-    }
-
-    records
+        let parsed: serde_json::Value = serde_json::from_str(line).ok()?;
+        extract_message(&parsed, session_id, project, &current_model)
+    })
 }
 
 fn extract_message(

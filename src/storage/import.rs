@@ -112,7 +112,8 @@ pub fn import_sqlite(from: &Path, dry_run: bool) -> Result<ImportReport> {
                 .or_insert_with(|| store.sealed_fingerprints(&provider));
             if seals.iter().any(|fp| before.contains(fp)) {
                 eprintln!(
-                    "tku: not importing {path}: it rolls up messages the record cache already rolled up"
+                    "tku: not importing {}: it rolls up messages the record cache already rolled up",
+                    crate::output::printable(&path)
                 );
                 report.skipped_files += 1;
                 continue;

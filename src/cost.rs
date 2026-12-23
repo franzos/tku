@@ -20,7 +20,7 @@ const FAST_MODE_MULTIPLIER: f64 = 2.0;
 /// five minutes. Sources that publish the 1-hour rate win; where one only
 /// publishes the 5-minute rate the 2x ratio is exact across every Anthropic
 /// model that carries the field, so it is derived rather than left 7% low.
-/// A source with no 5-minute rate prices cache writes at zero and stays there.
+/// With neither rate there is none, and cache writes are charged as input.
 pub fn resolve_cache_creation_1h_cost(
     input_cost_per_token: f64,
     cache_creation_cost: Option<f64>,
@@ -38,24 +38,19 @@ pub trait PricingMap {
 
     fn cost_for_record(&self, r: &UsageRecord) -> Option<f64> {
         let p = self.get(&r.model)?;
+        let input = p.input_cost_per_token;
         let mut cost = 0.0;
-        cost += r.input_tokens as f64 * p.input_cost_per_token;
+        cost += r.input_tokens as f64 * input;
         cost += r.output_tokens as f64 * p.output_cost_per_token;
-        if let Some(cr) = p.cache_read_input_token_cost {
-            cost += r.cache_read_input_tokens as f64 * cr;
-        }
+        cost += r.cache_read_input_tokens as f64 * p.cache_read_input_token_cost.unwrap_or(input);
         // The flat total is authoritative; the 5-minute figure is derived from
         // it so the two buckets can never disagree with the displayed tokens.
         let one_h = r
             .cache_creation_1h_input_tokens
             .min(r.cache_creation_input_tokens);
         let five_m = r.cache_creation_input_tokens - one_h;
-        if let Some(cc) = p.cache_creation_input_token_cost {
-            cost += five_m as f64 * cc;
-        }
-        if let Some(cc1h) = p.cache_creation_1h_input_token_cost {
-            cost += one_h as f64 * cc1h;
-        }
+        cost += five_m as f64 * p.cache_creation_input_token_cost.unwrap_or(input);
+        cost += one_h as f64 * p.cache_creation_1h_input_token_cost.unwrap_or(input);
         if r.fast_mode && p.supports_fast_mode {
             cost *= FAST_MODE_MULTIPLIER;
         }
@@ -221,7 +216,7 @@ mod tests {
         r.cache_creation_input_tokens = 1_000_000;
         r.cache_creation_1h_input_tokens = 1_000_000;
 
-        assert_eq!(pricing.cost_for_record(&r), Some(0.0));
+        assert_eq!(pricing.cost_for_record(&r), Some(5.0));
     }
 
     #[test]

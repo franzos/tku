@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use crate::types::{Provider, UsageRecord};
@@ -20,19 +21,6 @@ pub(crate) fn stable_fingerprint(provider: Provider, message_id: &str, request_i
     let h = fnv1a(FNV_OFFSET, provider.as_str().as_bytes());
     let h = fnv1a(h, message_id.as_bytes());
     fnv1a(h, request_id.as_bytes())
-}
-
-/// In-memory dedup key: `fp` continued over the account, so one message seen
-/// under two accounts is not collapsed into whichever was scanned first.
-pub(crate) fn dedup_key(fp: u64, account_uuid: Option<&str>) -> u64 {
-    fnv1a(fp, account_uuid.unwrap_or("").as_bytes())
-}
-
-fn record_key(r: &UsageRecord) -> u64 {
-    dedup_key(
-        stable_fingerprint(r.provider, &r.message_id, &r.request_id),
-        r.account_uuid.as_deref(),
-    )
 }
 
 /// The five token fields of one copy of a message, kept or replaced as a unit.
@@ -77,22 +65,28 @@ impl Tokens {
 }
 
 /// Fold another copy of `kept`'s message into it: the more complete copy's
-/// tokens (see [`Tokens::beats`]) and the earliest timestamp.
+/// tokens (see [`Tokens::beats`]), the earliest timestamp, and the copy's
+/// account when `kept` has none.
 pub(crate) fn merge_copy(kept: &mut UsageRecord, copy: &UsageRecord) {
     let tokens = Tokens::of(copy);
     if tokens.beats(Tokens::of(kept)) {
         tokens.apply(kept);
     }
     kept.timestamp = kept.timestamp.min(copy.timestamp);
+    if kept.account_uuid.is_none() {
+        kept.account_uuid.clone_from(&copy.account_uuid);
+    }
 }
 
-/// Merge records sharing a dedup key, in first-occurrence order.
+/// Merge records with the same provider, message id and request id, whatever
+/// their account, in first-occurrence order.
 ///
 /// Claude Code writes one line per content block, all with the same ids and
 /// only the last carrying the final usage, so the token fields come as a unit
 /// from the copy with the highest output (see [`merge_copy`]) and the timestamp
-/// is the earliest; other fields come from the first copy. Aggregates and
-/// records without any id pass through unmerged.
+/// is the earliest. The account is that of the first tagged copy; other fields
+/// come from the first copy. Aggregates and records without any id pass through
+/// unmerged.
 pub fn dedup(records: Vec<UsageRecord>) -> Vec<UsageRecord> {
     let mut index: HashMap<u64, usize> = HashMap::with_capacity(records.len());
     let mut out: Vec<UsageRecord> = Vec::with_capacity(records.len());
@@ -101,10 +95,10 @@ pub fn dedup(records: Vec<UsageRecord>) -> Vec<UsageRecord> {
             out.push(r);
             continue;
         }
-        match index.get(&record_key(&r)) {
-            Some(&i) => merge_copy(&mut out[i], &r),
-            None => {
-                index.insert(record_key(&r), out.len());
+        match index.entry(stable_fingerprint(r.provider, &r.message_id, &r.request_id)) {
+            Entry::Occupied(e) => merge_copy(&mut out[*e.get()], &r),
+            Entry::Vacant(e) => {
+                e.insert(out.len());
                 out.push(r);
             }
         }
@@ -270,18 +264,31 @@ mod tests {
     }
 
     #[test]
-    fn same_msg_req_under_different_accounts_does_not_collapse() {
-        // Collapsing here would silently transfer one account's tokens to the other.
+    fn same_msg_req_under_different_accounts_goes_to_the_first() {
         let mut a = out_tokens(Provider::Claude, "m1", 5);
         a.account_uuid = Some("org-aaa".to_string());
         let mut b = out_tokens(Provider::Claude, "m1", 9);
         b.account_uuid = Some("org-bbb".to_string());
         let out = dedup(vec![a, b]);
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 1);
         assert_eq!(out[0].account_uuid.as_deref(), Some("org-aaa"));
-        assert_eq!(out[0].output_tokens, 5);
-        assert_eq!(out[1].account_uuid.as_deref(), Some("org-bbb"));
-        assert_eq!(out[1].output_tokens, 9);
+        assert_eq!(out[0].output_tokens, 9);
+    }
+
+    #[test]
+    fn an_untagged_copy_takes_the_tag_of_a_tagged_one() {
+        let copy = |account: Option<&str>, output| UsageRecord {
+            account_uuid: account.map(str::to_string),
+            ..out_tokens(Provider::Claude, "m1", output)
+        };
+        let out = dedup(vec![
+            copy(None, 9),
+            copy(Some("org-aaa"), 5),
+            copy(Some("org-bbb"), 5),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].account_uuid.as_deref(), Some("org-aaa"));
+        assert_eq!(out[0].output_tokens, 9);
     }
 
     #[test]
@@ -348,8 +355,6 @@ mod tests {
             stable_fingerprint(Provider::Claude, "msg_1", "req_1"),
             0x2ace_50ef_438b_d68f
         );
-        let fp = stable_fingerprint(Provider::Claude, "msg_1", "req_1");
-        assert_eq!(dedup_key(fp, Some("org-1")), 0xd501_84ef_b1be_a3ba);
     }
 
     #[test]
@@ -358,7 +363,5 @@ mod tests {
             stable_fingerprint(Provider::Claude, "ab", "c"),
             stable_fingerprint(Provider::Claude, "a", "bc")
         );
-        let fp = stable_fingerprint(Provider::Claude, "m", "r");
-        assert_ne!(dedup_key(fp, None), fp);
     }
 }

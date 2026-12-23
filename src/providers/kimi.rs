@@ -4,7 +4,7 @@ use chrono::{DateTime, TimeZone, Utc};
 
 use super::{
     compute_provider_roots, discover_and_parse_with, discover_files, parse_jsonl_lines,
-    HomeFallback, Provider as ProviderDriver, XdgBase,
+    provider_dir, HomeFallback, Provider as ProviderDriver, XdgBase,
 };
 use crate::storage::Storage;
 use crate::types::{Provider, UsageRecord};
@@ -50,9 +50,7 @@ fn compute_roots() -> Vec<PathBuf> {
 
 /// Read model from ~/.kimi/config.json
 fn read_config_model() -> String {
-    let config_path = std::env::var("KIMI_HOME")
-        .map(PathBuf::from)
-        .ok()
+    let config_path = provider_dir("KIMI_HOME")
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".kimi")))
         .map(|p| p.join("config.json"));
 
@@ -94,8 +92,11 @@ fn parse_wire_file(
     session_id: &str,
     project: &str,
     config_model: &str,
-) -> Vec<UsageRecord> {
-    parse_jsonl_lines(path, "token_usage", |line: &str| {
+) -> Option<Vec<UsageRecord>> {
+    parse_jsonl_lines(path, |line: &str| {
+        if !line.contains("token_usage") {
+            return None;
+        }
         let parsed: serde_json::Value = serde_json::from_str(line).ok()?;
         extract_record(&parsed, session_id, project, config_model)
     })
@@ -179,4 +180,25 @@ fn extract_record(
         account_uuid: None,
         aggregate: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_kimi_home_counts_as_unset() {
+        crate::storage::with_scratch_home("empty-kimi-home", || {
+            let kimi = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".kimi");
+            std::fs::create_dir_all(&kimi).unwrap();
+            std::fs::write(kimi.join("config.json"), r#"{"model":"from-home"}"#).unwrap();
+
+            std::env::set_var("KIMI_HOME", "");
+            assert_eq!(read_config_model(), "from-home");
+            assert_eq!(compute_roots(), [kimi.join("sessions")]);
+
+            std::env::set_var("KIMI_HOME", "relative");
+            assert_eq!(compute_roots(), [Path::new("relative/sessions")]);
+        });
+    }
 }

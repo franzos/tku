@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use super::{
-    compute_provider_roots, discover_and_parse_with, discover_files_with, HomeFallback,
+    compute_provider_roots, discover_and_parse_with, discover_files_with, read_json, HomeFallback,
     Provider as ProviderDriver, XdgBase,
 };
 use crate::storage::Storage;
@@ -81,7 +81,7 @@ struct DroidTokenUsage {
 }
 
 /// Normalize model name: strip `custom:` prefix, remove `[Provider]` brackets,
-/// lowercase, dots to hyphens, collapse multiple hyphens.
+/// lowercase, dots to hyphens in Claude names, collapse multiple hyphens.
 fn normalize_model(raw: &str) -> String {
     let mut s = raw.to_string();
 
@@ -100,7 +100,9 @@ fn normalize_model(raw: &str) -> String {
     }
 
     s = s.to_lowercase();
-    s = s.replace('.', "-");
+    if s.starts_with("claude") {
+        s = s.replace('.', "-");
+    }
 
     // Collapse multiple hyphens
     while s.contains("--") {
@@ -110,27 +112,21 @@ fn normalize_model(raw: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
-fn parse_settings_file(path: &Path) -> Vec<UsageRecord> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-
-    let settings: DroidSettingsJson = match serde_json::from_str(&content) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
+fn parse_settings_file(path: &Path) -> Option<Vec<UsageRecord>> {
+    let Some(settings) = read_json::<DroidSettingsJson>(path)? else {
+        return Some(Vec::new());
     };
 
     let token_usage = match settings.token_usage {
         Some(t) => t,
-        None => return Vec::new(),
+        None => return Some(Vec::new()),
     };
 
     let input = token_usage.input_tokens.unwrap_or(0);
     let output = token_usage.output_tokens.unwrap_or(0);
 
     if input == 0 && output == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     let cache_creation = token_usage.cache_creation_tokens.unwrap_or(0);
@@ -166,7 +162,7 @@ fn parse_settings_file(path: &Path) -> Vec<UsageRecord> {
 
     let message_id = format!("droid:{session_id}:{timestamp}:{input}:{output}");
 
-    vec![UsageRecord {
+    Some(vec![UsageRecord {
         provider: Provider::Droid,
         session_id,
         timestamp,
@@ -182,5 +178,21 @@ fn parse_settings_file(path: &Path) -> Vec<UsageRecord> {
         fast_mode: false,
         account_uuid: None,
         aggregate: false,
-    }]
+    }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn droid_keeps_dots_for_other_vendors() {
+        for (raw, name) in [
+            ("custom:Claude-Opus-4.5-[Anthropic]", "claude-opus-4-5"),
+            ("gpt-5.1-codex", "gpt-5.1-codex"),
+            ("custom:GLM-4.6-[Z.AI]", "glm-4.6"),
+        ] {
+            assert_eq!(normalize_model(raw), name);
+        }
+    }
 }

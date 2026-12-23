@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,17 +19,19 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package
         run: |
@@ -46,17 +49,19 @@ jobs:
             tku-${{ matrix.target }}.tar.gz.sha256
 
   deb:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
 
       - name: Install cargo-deb
-        run: cargo install cargo-deb
+        run: cargo install cargo-deb --version 3.8.0 --locked
 
       - name: Build deb package
-        run: cargo deb
+        run: cargo deb -- --locked
 
       - name: Upload deb artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -65,17 +70,19 @@ jobs:
           path: target/debian/*.deb
 
   rpm:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
 
       - name: Install cargo-generate-rpm
-        run: cargo install cargo-generate-rpm
+        run: cargo install cargo-generate-rpm --version 0.21.1 --locked
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Build rpm package
         run: cargo generate-rpm
@@ -88,14 +95,32 @@ jobs:
 
   release:
     needs: [build, deb, rpm]
-    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
     permissions:
       contents: write # create the GitHub release and upload assets
+      id-token: write # keyless signing via OIDC
+      attestations: write # store the attestation on GitHub
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           merge-multiple: true
+
+      # One SLSA build provenance bundle over the exact files a verifier downloads.
+      - name: Attest provenance
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            tku-*.tar.gz
+            *.deb
+            *.rpm
+
+      - name: Name the attestation bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" "tku-${GITHUB_REF_NAME}.sigstore.json"
 
       - name: Create release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -107,36 +132,4 @@ jobs:
             tku-*.tar.gz.sha256
             *.deb
             *.rpm
-
-  # Hash the exact release artifacts (post-strip bytes as uploaded), so the SLSA
-  # provenance subjects match what a verifier downloads.
-  hashes:
-    needs: [build, deb, rpm]
-    runs-on: ubuntu-latest
-    outputs:
-      hashes: ${{ steps.hash.outputs.hashes }}
-    steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          merge-multiple: true
-
-      - name: Compute subject hashes
-        id: hash
-        run: |
-          sha256sum tku-*.tar.gz *.deb *.rpm > SHA256SUMS
-          echo "hashes=$(base64 -w0 SHA256SUMS)" >> "$GITHUB_OUTPUT"
-
-  # Keyless SLSA build provenance (OIDC -> Sigstore), attached to the release.
-  # The generator must be referenced by tag, not SHA, so slsa-verifier can
-  # resolve the trusted builder; this trades ~2 points on Pinned-Dependencies.
-  provenance:
-    needs: [hashes, release]
-    permissions:
-      id-token: write # keyless signing via OIDC
-      contents: write # attach the provenance to the release
-      actions: read
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
-    with:
-      base64-subjects: ${{ needs.hashes.outputs.hashes }}
-      upload-assets: true
+            *.sigstore.json

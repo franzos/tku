@@ -86,8 +86,11 @@ fn project_from_path(path: &Path) -> String {
     "pi".to_string()
 }
 
-fn parse_jsonl_file(path: &Path, session_id: &str, project: &str) -> Vec<UsageRecord> {
-    parse_jsonl_lines(path, "\"assistant\"", |line: &str| {
+fn parse_jsonl_file(path: &Path, session_id: &str, project: &str) -> Option<Vec<UsageRecord>> {
+    parse_jsonl_lines(path, |line: &str| {
+        if !line.contains("\"assistant\"") {
+            return None;
+        }
         let parsed: serde_json::Value = serde_json::from_str(line).ok()?;
         extract_record(&parsed, session_id, project)
     })

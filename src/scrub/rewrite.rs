@@ -6,6 +6,8 @@
 //! against the original *as parsed trees* — comparing raw bytes only would miss
 //! both over-redaction and `\uXXXX`-escaped survivors.
 
+use std::collections::HashSet;
+
 use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{bail, Result};
 use serde_json::Value;
@@ -33,63 +35,79 @@ pub fn encoded_forms(value: &str) -> Vec<String> {
     forms
 }
 
-/// One automaton over every encoded form of every secret, built once and reused
-/// across the whole corpus.
-pub struct Matcher {
+/// Leftmost-longest, so a JWT nested inside a Bearer header, or a line inside
+/// a whole private key, is replaced once, by the longer pattern.
+struct Sweep {
     ac: AhoCorasick,
     replacements: Vec<String>,
-    values: Vec<String>,
+}
+
+impl Sweep {
+    /// The first of two equal patterns wins.
+    fn new(patterns: impl Iterator<Item = (String, String)>) -> Result<Self> {
+        let mut seen = HashSet::new();
+        let (patterns, replacements): (Vec<String>, Vec<String>) = patterns
+            .filter(|(pattern, _)| !pattern.is_empty() && seen.insert(pattern.clone()))
+            .unzip();
+        let ac = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(&patterns)?;
+        Ok(Self { ac, replacements })
+    }
+
+    fn replace(&self, text: &str) -> String {
+        self.ac.replace_all(text, &self.replacements)
+    }
+}
+
+/// Automata over the encoded forms of every secret, built once and reused
+/// across the whole corpus.
+///
+/// Two, because `\n` in JSON text is a line break while in decoded or plain
+/// text it is a backslash and an `n`: the same bytes are then two different
+/// values, and the undo map has to name the right one.
+pub struct Matcher {
+    /// JSON text: only the escaped form of a value stands for that value.
+    json: Sweep,
+    /// Everything else: the value itself, then its escaped form.
+    plain: Sweep,
 }
 
 impl Matcher {
     pub fn new(secrets: &[Secret]) -> Result<Self> {
-        let mut patterns = Vec::new();
-        let mut replacements = Vec::new();
-        let mut values = Vec::new();
-
-        for s in secrets {
-            let with = redact::mask(s.detector, &s.value, &s.fp);
-            for form in encoded_forms(&s.value) {
-                if form.is_empty() {
-                    continue;
-                }
-                patterns.push(form);
-                replacements.push(with.clone());
-            }
-            values.push(s.value.clone());
-        }
-
-        // Leftmost-longest so a JWT nested inside a Bearer header is replaced
-        // once, by the longer pattern.
-        let ac = AhoCorasick::builder()
-            .match_kind(MatchKind::LeftmostLongest)
-            .build(&patterns)?;
+        let forms: Vec<(Vec<String>, String)> = secrets
+            .iter()
+            .map(|s| {
+                (
+                    encoded_forms(&s.value),
+                    redact::mask(s.detector, &s.value, &s.fp),
+                )
+            })
+            .collect();
+        let raw = forms.iter().map(|(f, with)| (f[0].clone(), with.clone()));
+        let escaped = forms
+            .iter()
+            .map(|(f, with)| (f[f.len() - 1].clone(), with.clone()));
 
         Ok(Self {
-            ac,
-            replacements,
-            values,
+            json: Sweep::new(escaped.clone())?,
+            plain: Sweep::new(raw.chain(escaped))?,
         })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.plain.replacements.is_empty()
     }
 
     pub fn has_match(&self, text: &str) -> bool {
-        self.ac.find(text).is_some()
+        self.survivors(text).is_some()
     }
 
-    pub fn replace(&self, text: &str) -> String {
-        self.ac.replace_all(text, &self.replacements)
-    }
-
-    /// Any secret value present in `text` in any encoded form.
-    fn survivors(&self, text: &str) -> Option<&str> {
-        self.values
-            .iter()
-            .find(|v| encoded_forms(v).iter().any(|f| text.contains(f.as_str())))
-            .map(|v| v.as_str())
+    /// Length of a secret present in `text` in any encoded form. A
+    /// leftmost-longest search can hide one match behind another, but it always
+    /// reports one when there is any.
+    fn survivors(&self, text: &str) -> Option<usize> {
+        self.plain.ac.find(text).map(|m| m.len())
     }
 }
 
@@ -107,7 +125,7 @@ fn verify_tree(before: &Value, after: &Value, m: &Matcher) -> Result<()> {
             if b == a {
                 return Ok(());
             }
-            if m.replace(b) != *a {
+            if m.plain.replace(b) != *a {
                 bail!("string leaf changed by something other than a redaction");
             }
             Ok(())
@@ -127,7 +145,7 @@ fn verify_tree(before: &Value, after: &Value, m: &Matcher) -> Result<()> {
             }
             for ((bk, bv), (ak, av)) in b.iter().zip(a.iter()) {
                 if bk != ak {
-                    bail!("object key was rewritten: {bk:?} -> {ak:?}");
+                    bail!("object key was rewritten");
                 }
                 verify_tree(bv, av, m)?;
             }
@@ -144,7 +162,7 @@ fn verify_absence(v: &Value, m: &Matcher) -> Result<()> {
     match v {
         Value::String(s) => {
             if let Some(found) = m.survivors(s) {
-                bail!("secret survived the rewrite (len {})", found.len());
+                bail!("secret survived the rewrite (len {})", found);
             }
             Ok(())
         }
@@ -163,7 +181,7 @@ pub fn assert_absent(input: &str, m: &Matcher, jsonl: bool) -> Result<()> {
         match serde_json::from_str::<Value>(text) {
             Ok(v) => verify_absence(&v, m),
             Err(_) => match m.survivors(text) {
-                Some(found) => bail!("secret survived (len {})", found.len()),
+                Some(found) => bail!("secret survived (len {})", found),
                 None => Ok(()),
             },
         }
@@ -180,6 +198,25 @@ pub fn assert_absent(input: &str, m: &Matcher, jsonl: bool) -> Result<()> {
     Ok(())
 }
 
+/// Rewrite one JSON document or one piece of plain text.
+fn rewrite_unit(input: &str, m: &Matcher) -> Result<String> {
+    let Ok(before) = serde_json::from_str::<Value>(input) else {
+        // Bytes outside the replaced spans are unchanged by construction, so
+        // absence is the meaningful assertion.
+        let out = m.plain.replace(input);
+        if let Some(found) = m.survivors(&out) {
+            bail!("secret survived the rewrite (len {found})");
+        }
+        return Ok(out);
+    };
+    let out = m.json.replace(input);
+    let after = serde_json::from_str::<Value>(&out)
+        .map_err(|e| anyhow::anyhow!("no longer parses as JSON: {e}"))?;
+    verify_tree(&before, &after, m)?;
+    verify_absence(&after, m)?;
+    Ok(out)
+}
+
 /// Rewrite `input`, returning `None` when nothing matched.
 ///
 /// On `Err` the caller must leave the file untouched.
@@ -188,12 +225,14 @@ pub fn rewrite_text(input: &str, m: &Matcher, jsonl: bool) -> Result<Option<Stri
         return Ok(None);
     }
 
-    let out = m.replace(input);
-    if out == input {
-        return Ok(None);
-    }
-
-    if jsonl {
+    let out = if jsonl {
+        let mut out = String::with_capacity(input.len());
+        for (i, line) in input.split_inclusive('\n').enumerate() {
+            let text = line.strip_suffix('\n').unwrap_or(line);
+            let new = rewrite_unit(text, m).map_err(|e| anyhow::anyhow!("line {}: {e}", i + 1))?;
+            out.push_str(&new);
+            out.push_str(&line[text.len()..]);
+        }
         if out.lines().count() != input.lines().count() {
             bail!(
                 "line count changed: {} -> {}",
@@ -201,34 +240,17 @@ pub fn rewrite_text(input: &str, m: &Matcher, jsonl: bool) -> Result<Option<Stri
                 out.lines().count()
             );
         }
-        for (i, (before, after)) in input.lines().zip(out.lines()).enumerate() {
-            let Ok(bv) = serde_json::from_str::<Value>(before) else {
-                // Line was not JSON to begin with; raw absence is all we can assert.
-                if let Some(found) = m.survivors(after) {
-                    bail!("line {}: secret survived (len {})", i + 1, found.len());
-                }
-                continue;
-            };
-            let av = serde_json::from_str::<Value>(after)
-                .map_err(|e| anyhow::anyhow!("line {} no longer parses as JSON: {e}", i + 1))?;
-            verify_tree(&bv, &av, m).map_err(|e| anyhow::anyhow!("line {}: {e}", i + 1))?;
-            verify_absence(&av, m).map_err(|e| anyhow::anyhow!("line {}: {e}", i + 1))?;
-        }
+        out
     } else {
-        // Plain text: bytes outside the replaced spans are unchanged by
-        // construction, so absence is the meaningful assertion. If the file
-        // happened to be JSON, hold it to the same structural bar.
+        let out = rewrite_unit(input, m)?;
+        // An array of strings can hold a secret that no single string does.
         if let Some(found) = m.survivors(&out) {
-            bail!("secret survived the rewrite (len {})", found.len());
+            bail!("secret survived the rewrite (len {found})");
         }
-        if let Ok(bv) = serde_json::from_str::<Value>(input) {
-            let av = serde_json::from_str::<Value>(&out)
-                .map_err(|e| anyhow::anyhow!("file no longer parses as JSON: {e}"))?;
-            verify_tree(&bv, &av, m)?;
-        }
-    }
+        out
+    };
 
-    Ok(Some(out))
+    Ok((out != input).then_some(out))
 }
 
 #[cfg(test)]
@@ -342,6 +364,45 @@ mod tests {
         let err = assert_absent(line, &m, true).unwrap_err().to_string();
         assert!(err.contains("survived"), "unexpected error: {err}");
         assert!(assert_absent(r#"{"b":"clean"}"#, &m, true).is_ok());
+    }
+
+    #[test]
+    fn an_escaped_and_a_plain_line_break_are_different_values() {
+        // In JSON text `\n` is a line break, in the decoded string of nested
+        // JSON it is a backslash and an `n`.
+        let real = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----";
+        let nested = real.replace('\n', "\\n");
+        let m = matcher(&[
+            ("private-key", real, "aaaaaaaa"),
+            ("private-key", &nested, "bbbbbbbb"),
+        ]);
+        let line = serde_json::json!({ "a": real, "b": nested }).to_string();
+        let out = rewrite_text(&line, &m, true).unwrap().unwrap();
+        assert_eq!(
+            out,
+            r#"{"a":"[REDACTED:private-key:aaaaaaaa]","b":"[REDACTED:private-key:bbbbbbbb]"}"#
+        );
+        let out = rewrite_text(&nested, &m, false).unwrap().unwrap();
+        assert_eq!(out, "[REDACTED:private-key:bbbbbbbb]");
+    }
+
+    #[test]
+    fn a_line_inside_a_whole_key_does_not_split_it() {
+        let key = crate::scrub::detect::fake_key("", 1, 3);
+        let whole = key.join("\n");
+        let m = matcher(&[
+            ("private-key", &key[2], "bbbbbbbb"),
+            ("private-key", &whole, "aaaaaaaa"),
+        ]);
+        let text = format!("{whole}\n{}", key[2]);
+        let out = rewrite_text(&text, &m, false).unwrap().unwrap();
+        assert_eq!(
+            out,
+            "[REDACTED:private-key:aaaaaaaa]\n[REDACTED:private-key:bbbbbbbb]"
+        );
+        assert!(m.survivors(&whole).is_some());
+        assert!(m.survivors(&key[2]).is_some());
+        assert!(m.survivors(&out).is_none());
     }
 
     #[test]

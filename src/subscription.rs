@@ -24,6 +24,10 @@ const CALIBRATION_THRESHOLDS: &[f64] = &[
     2.5, 5.0, 10.0, 30.0, 50.0, 70.0, 90.0, 95.0, 96.0, 97.0, 98.0, 99.0, 100.0,
 ];
 
+/// A fetch can confirm a value that gives no reliable ratio, so such a row is
+/// asked about once per interval, not on every run.
+const RECHECK_MINUTES: i64 = 10;
+
 // --- API response ---
 
 #[derive(Debug, Deserialize)]
@@ -112,6 +116,12 @@ struct UsageWindow {
     resets_at: Option<String>,
 }
 
+impl UsageWindow {
+    fn cycle_end(&self) -> Option<DateTime<Utc>> {
+        self.resets_at.as_ref()?.parse().ok().map(round_to_minute)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ExtraUsage {
     is_enabled: bool,
@@ -164,13 +174,13 @@ struct CachedProfile {
 
 // --- OAuth credentials ---
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Credentials {
     #[serde(rename = "claudeAiOauth")]
     claude_ai_oauth: Option<OAuthCredentials>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct OAuthCredentials {
     #[serde(rename = "accessToken")]
     access_token: String,
@@ -261,13 +271,14 @@ pub fn run(
     // Plan mode with multiple registered accounts is ambiguous — the
     // recommendation is per-account, so we refuse to guess.
     if plan && account.is_none() && registry.accounts.len() > 1 {
-        eprintln!(
+        bail!(
             "Multiple Claude accounts registered. Specify --account <name>, or use `tku sub --all` for an overview."
         );
-        std::process::exit(1);
     }
 
     let store = crate::creds::live()?;
+    // The live login is refreshed by Claude Code, a stashed one only after a switch.
+    let mut uses_stash = false;
     let (creds, requested_id) = if let Some(name) = account {
         let acct = registry.find_by_name(name).ok_or_else(|| {
             anyhow::anyhow!(
@@ -289,6 +300,7 @@ pub fn run(
                     format!("Cannot load live credentials while account '{name}' is active")
                 })?
         } else {
+            uses_stash = true;
             let path = crate::accounts::stashed_creds_path("claude", name)
                 .ok_or_else(|| anyhow::anyhow!("cannot determine stash path"))?;
             if !path.exists() {
@@ -303,32 +315,21 @@ pub fn run(
         };
         (creds, Some(acct.id.clone()))
     } else {
-        match read_live_credentials(&store) {
-            Ok(Some(c)) => (c, None),
-            Ok(None) => {
-                eprintln!("Claude Code login not found ({}).", store.describe());
-                eprintln!("Sign in to Claude Code to create it.");
-                eprintln!();
-                eprintln!("The subscription command currently only supports Claude Max/Pro.");
-                std::process::exit(1);
-            }
-            Err(e) => {
-                eprintln!(
-                    "Could not read the Claude Code login ({}): {e:#}",
+        let creds = read_live_credentials(&store)
+            .with_context(|| {
+                format!("Could not read the Claude Code login ({})", store.describe())
+            })?
+            .with_context(|| {
+                format!(
+                    "Claude Code login not found ({}). Sign in to Claude Code to create it. `tku sub` supports Claude subscriptions only.",
                     store.describe()
-                );
-                std::process::exit(1);
-            }
-        }
+                )
+            })?;
+        (creds, None)
     };
 
-    let oauth = match creds.claude_ai_oauth {
-        Some(o) => o,
-        None => {
-            eprintln!("No Claude OAuth token found in the live login.");
-            eprintln!("Sign in to Claude Code to generate an OAuth token.");
-            std::process::exit(1);
-        }
+    let Some(oauth) = creds.claude_ai_oauth else {
+        bail!("No Claude OAuth token in this login. Sign in to Claude Code to create one.");
     };
 
     // Snapshots are keyed by the requested account, else the latest switch
@@ -338,20 +339,25 @@ pub fn run(
         .unwrap_or_else(|| "unknown".to_string());
 
     let now_ms = Utc::now().timestamp_millis() as u64;
-    if now_ms > oauth.expires_at {
-        if account.is_some() {
-            eprintln!(
-                "Stashed OAuth token for this account has expired. Switch to it with `tku account use <name>` and run Claude Code once to refresh."
-            );
-        } else {
-            eprintln!("Claude OAuth token expired. Run Claude Code to refresh your session.");
+    let expired = now_ms > oauth.expires_at;
+    if expired && !offline {
+        match account {
+            Some(name) if uses_stash => eprintln!(
+                "OAuth token of account '{name}' expired, showing saved usage. Switch to it with `tku account use {name}` and run Claude Code once to refresh."
+            ),
+            Some(name) => eprintln!(
+                "OAuth token of account '{name}' expired, showing saved usage. Run Claude Code to refresh your session."
+            ),
+            None => eprintln!(
+                "Claude OAuth token expired, showing saved usage. Run Claude Code to refresh your session."
+            ),
         }
-        std::process::exit(1);
     }
+    let can_fetch = may_fetch(offline, expired);
 
     let claude_records = records.iter().filter(|r| r.provider == Provider::Claude);
     let claude_records: Vec<&UsageRecord> = match account {
-        None => claude_records.collect(),
+        None => active_account_records(claude_records, &registry),
         Some(name) => records_owned_by(claude_records, name, &registry),
     };
 
@@ -360,45 +366,15 @@ pub fn run(
     // Try to determine cycle boundaries from existing snapshots first
     let cached_cycle = current_cycle_from_snapshots(&store);
 
-    // Decide whether we need an API call
-    let needs_fetch = if offline {
-        false
-    } else if live {
-        true
-    } else if let Some((cycle_start, cycle_end)) = cached_cycle {
-        let target = round_to_minute(cycle_end);
-        let snapshot = store
-            .snapshots
-            .iter()
-            .find(|s| round_to_minute(s.cycle_end) == target);
-        match snapshot {
-            None => true,
-            Some(snap) => {
-                // Below 2.5%: always fetch (not enough data for reliable ratio)
-                if snap.utilization < 2.5 {
-                    true
-                } else if let Some(cal_cost) = snap.cost_at_calibration {
-                    // Estimate current % and check if we crossed a threshold
-                    let cost_now = cost_in_range(&claude_records, cycle_start, Utc::now(), pricing);
-                    let cost_per_pct = cal_cost / snap.utilization;
-                    let estimated = if cost_per_pct > 0.0 {
-                        cost_now.unwrap_or(0.0) / cost_per_pct
-                    } else {
-                        snap.utilization
-                    };
-                    should_calibrate(snap.utilization, estimated)
-                } else {
-                    // Legacy snapshot without cost — calibrate once to get the ratio
-                    true
-                }
-            }
-        }
-    } else {
-        // No snapshot at all — must fetch
-        true
-    };
+    let fetch = can_fetch
+        && (live
+            || cached_cycle.is_none_or(|(start, end)| {
+                let now = Utc::now();
+                let cost_now = cost_in_range(&claude_records, start, now, pricing);
+                needs_fetch(find_snapshot(&store, end), cost_now.unwrap_or(0.0), now)
+            }));
 
-    let usage = if needs_fetch {
+    let usage = if fetch {
         match fetch_usage(&oauth.access_token) {
             Ok(u) => Some(u),
             Err(_) => {
@@ -416,9 +392,7 @@ pub fn run(
 
     let seven_day = usage.as_ref().and_then(|u| u.seven_day.as_ref());
 
-    let resets_at = seven_day
-        .and_then(|w| w.resets_at.as_ref())
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+    let resets_at = seven_day.and_then(UsageWindow::cycle_end);
 
     let resets_at = match resets_at {
         Some(r) => r,
@@ -427,7 +401,7 @@ pub fn run(
                 end
             } else {
                 bail!(
-                    "Cannot determine billing cycle. Run with network access to fetch current usage."
+                    "Cannot determine billing cycle: no saved usage for this account. Run with network access and a valid login to fetch it."
                 );
             }
         }
@@ -439,7 +413,7 @@ pub fn run(
     // Live plan: profile API → cached profile → OAuth claims. Falling back
     // silently keeps offline runs working; a stale-after-switch state is
     // bounded by the 24h profile cache.
-    let (live_plan, profile) = resolve_live_plan(&oauth.access_token, &account_id, offline);
+    let (live_plan, profile) = resolve_live_plan(&oauth.access_token, &account_id, !can_fetch);
     let oauth_plan = detect_plan(&oauth);
     let resolved_plan = live_plan.or(oauth_plan);
 
@@ -548,7 +522,7 @@ pub fn run(
 
     // Table
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_content_arrangement(ContentArrangement::Dynamic);
     table.set_header(vec![
         Cell::new("Period"),
@@ -565,10 +539,8 @@ pub fn run(
         let (usage_pct, source) = if is_current {
             (current_pct, current_source)
         } else {
-            match find_snapshot(&store, *end) {
-                Some(pct) => (Some(pct), UsageSource::Cached),
-                None => (None, UsageSource::Cached),
-            }
+            let saved = find_snapshot(&store, *end).map(|s| s.utilization);
+            (saved, UsageSource::Cached)
         };
 
         let usage_str = match (usage_pct, source) {
@@ -618,7 +590,7 @@ pub fn run(
                 for (name, pct) in u.scoped_model_limits() {
                     if pct > 0.0 {
                         table.add_row(vec![
-                            Cell::new(format!("  └─ {name}")),
+                            Cell::new(format!("  └─ {}", crate::output::printable(&name))),
                             Cell::new(format!("{:.0}%", pct)),
                             Cell::new(""),
                             Cell::new(""),
@@ -645,6 +617,34 @@ fn should_calibrate(last_real_pct: f64, estimated_pct: f64) -> bool {
         .any(|&t| last_real_pct < t && estimated_pct >= t)
 }
 
+/// Utilization scaled by the cost since the last fetch; `None` without a usable calibration.
+fn estimate(snap: &CycleSnapshot, cost_now: f64) -> Option<f64> {
+    let cal_cost = snap.cost_at_calibration?;
+    (snap.utilization > 0.0 && cal_cost > 0.0).then(|| cost_now / (cal_cost / snap.utilization))
+}
+
+fn may_fetch(offline: bool, expired: bool) -> bool {
+    !offline && !expired
+}
+
+/// Whether the saved row of the current cycle has to be confirmed by the API.
+fn needs_fetch(snap: Option<&CycleSnapshot>, cost_now: f64, now: DateTime<Utc>) -> bool {
+    let Some(snap) = snap else {
+        return true;
+    };
+    let estimated = estimate(snap, cost_now);
+    // Usage never drops within a cycle, so a lower estimate means the calibration is off.
+    if estimated
+        .is_some_and(|e| should_calibrate(snap.utilization, e) || e < snap.utilization - 1.0)
+    {
+        return true;
+    }
+    // A capture from the future, taken before the clock was corrected, is due as well.
+    let age = now - snap.captured_at;
+    (estimated.is_none() || snap.utilization < 2.5)
+        && (age < Duration::zero() || age >= Duration::minutes(RECHECK_MINUTES))
+}
+
 /// Resolve the current week's utilization and its source.
 fn resolve_current_usage(
     usage: Option<&UsageResponse>,
@@ -662,21 +662,16 @@ fn resolve_current_usage(
     }
 
     // Try to estimate from snapshot
-    let target = round_to_minute(cycle_end);
-    let snapshot = store
-        .snapshots
-        .iter()
-        .find(|s| round_to_minute(s.cycle_end) == target);
-    if let Some(snap) = snapshot {
-        if let Some(cal_cost) = snap.cost_at_calibration {
-            if snap.utilization > 0.0 && cal_cost > 0.0 {
-                let cost_per_pct = cal_cost / snap.utilization;
-                let cycle_start = cycle_end - Duration::days(7);
-                let cost_now = current_cost
-                    .or_else(|| cost_in_range(records, cycle_start, Utc::now(), pricing));
-                let estimated = cost_now.unwrap_or(0.0) / cost_per_pct;
-                return (Some(estimated), UsageSource::Estimated);
-            }
+    if let Some(snap) = find_snapshot(store, cycle_end) {
+        let cycle_start = cycle_end - Duration::days(7);
+        let cost_now =
+            current_cost.or_else(|| cost_in_range(records, cycle_start, Utc::now(), pricing));
+        if let Some(estimated) = estimate(snap, cost_now.unwrap_or(0.0)) {
+            // Usage never drops within a cycle, so the confirmed value is the lower bound.
+            return (
+                Some(estimated.max(snap.utilization)),
+                UsageSource::Estimated,
+            );
         }
         // Snapshot exists but can't estimate — return cached value
         return (Some(snap.utilization), UsageSource::Cached);
@@ -819,7 +814,7 @@ fn save_cached_profile(account_id: &str, profile: &ProfileResponse) {
         return;
     };
     if let Some(parent) = path.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
+        if let Err(e) = paths::create_private_dir(parent) {
             eprintln!("warning: failed to create profile cache dir: {e}");
             return;
         }
@@ -916,12 +911,11 @@ fn parse_known(data: &str, migration_id: &str) -> Option<OnDiskStore> {
         accounts: BTreeMap<String, AccountSnapshots>,
     }
     if let Ok(v2) = serde_json::from_str::<V2Probe>(data) {
-        if v2.version >= 2 {
-            return Some(OnDiskStore {
-                version: v2.version,
-                accounts: v2.accounts,
-            });
-        }
+        // A newer version may hold fields this build would drop on save.
+        return (v2.version == 2).then_some(OnDiskStore {
+            version: v2.version,
+            accounts: v2.accounts,
+        });
     }
 
     #[derive(Deserialize)]
@@ -943,6 +937,23 @@ fn parse_known(data: &str, migration_id: &str) -> Option<OnDiskStore> {
     }
 
     None
+}
+
+/// [`parse_known`], with an empty file counting as an empty store.
+fn parse_store(data: &str, migration_id: &str) -> Result<OnDiskStore> {
+    if data.trim().is_empty() {
+        return Ok(OnDiskStore::default_v2());
+    }
+    parse_known(data, migration_id).context("unrecognized format")
+}
+
+/// The store on disk; empty when the file does not exist.
+fn read_on_disk(path: &std::path::Path, migration_id: &str) -> Result<OnDiskStore> {
+    let data = match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        read => read.with_context(|| format!("cannot read {}", redact(path)))?,
+    };
+    parse_store(&data, migration_id).with_context(|| format!("cannot parse {}", redact(path)))
 }
 
 /// Snapshots taken before the account was registered live under "unknown";
@@ -998,14 +1009,8 @@ pub fn rekey_snapshots(old: &str, new: &str) -> Result<()> {
 /// Two raw store files merged per account through [`merge_snapshots`]. Errors
 /// when either is not a v1 or v2 store, so an unknown shape is never replaced.
 pub(crate) fn merge_store_files(dest: &str, src: &str) -> Result<String> {
-    let parse = |data: &str| -> Result<OnDiskStore> {
-        if data.trim().is_empty() {
-            return Ok(OnDiskStore::default_v2());
-        }
-        parse_known(data, "unknown").ok_or_else(|| anyhow::anyhow!("unrecognized format"))
-    };
-    let mut merged = parse(dest).context("destination is not a snapshot store")?;
-    for (id, theirs) in parse(src)
+    let mut merged = parse_store(dest, "unknown").context("destination is not a snapshot store")?;
+    for (id, theirs) in parse_store(src, "unknown")
         .context("source is not a snapshot store")?
         .accounts
     {
@@ -1018,23 +1023,28 @@ pub(crate) fn merge_store_files(dest: &str, src: &str) -> Result<String> {
     Ok(serde_json::to_string_pretty(&merged)?)
 }
 
-/// Union of two histories, one entry per (cycle minute, plan) keeping the
-/// later capture, ordered by `cycle_end`. Never truncated.
+/// Union of two histories: their captures applied in the order they were
+/// taken, so a row without a plan joins the tagged row of its cycle.
 fn merge_snapshots(a: Vec<CycleSnapshot>, b: Vec<CycleSnapshot>) -> Vec<CycleSnapshot> {
     let mut all: Vec<CycleSnapshot> = a.into_iter().chain(b).collect();
-    all.sort_by(|x, y| y.captured_at.cmp(&x.captured_at));
-    let mut seen: Vec<(DateTime<Utc>, Option<Plan>)> = Vec::new();
-    all.retain(|s| {
-        let key = (round_to_minute(s.cycle_end), s.plan);
-        if seen.contains(&key) {
-            false
-        } else {
-            seen.push(key);
-            true
-        }
-    });
-    all.sort_by_key(|s| s.cycle_end);
-    all
+    all.sort_by_key(|s| s.captured_at);
+    let mut merged = Vec::new();
+    for s in all {
+        apply_snapshot(
+            &mut merged,
+            s.cycle_end,
+            s.utilization,
+            s.cost_at_calibration,
+            s.plan,
+            s.captured_at,
+        );
+    }
+    merged
+}
+
+fn account_history(on_disk: &OnDiskStore, id: &str) -> Vec<CycleSnapshot> {
+    let saved = on_disk.accounts.get(id).map(|a| a.snapshots.clone());
+    merge_snapshots(saved.unwrap_or_default(), Vec::new())
 }
 
 fn load_snapshots(id: &str) -> SnapshotStore {
@@ -1044,23 +1054,19 @@ fn load_snapshots(id: &str) -> SnapshotStore {
             snapshots: Vec::new(),
         };
     };
-    let data = fs::read_to_string(&path).unwrap_or_default();
-    let on_disk = parse_on_disk(&data, id);
-    let snapshots = on_disk
-        .accounts
-        .get(id)
-        .map(|a| a.snapshots.clone())
-        .unwrap_or_default();
+    let on_disk = read_on_disk(&path, id).unwrap_or_else(|e| {
+        eprintln!("warning: usage history not loaded: {e:#}");
+        OnDiskStore::default_v2()
+    });
     SnapshotStore {
         id: id.to_string(),
-        snapshots,
+        snapshots: account_history(&on_disk, id),
     }
 }
 
-/// In-memory snapshot mutation, factored out so the fork-on-plan-change
-/// logic is unit-testable without disk I/O. Mid-cycle plan change: if an
-/// existing entry for this cycle has a different tagged plan, fork — leave
-/// the old entry intact and append a new one.
+/// Record one capture: one row per cycle and plan. A capture without a plan
+/// updates the latest row of its cycle, and a row without one takes the plan
+/// of the next capture.
 fn apply_snapshot(
     snapshots: &mut Vec<CycleSnapshot>,
     cycle_end: DateTime<Utc>,
@@ -1069,24 +1075,18 @@ fn apply_snapshot(
     plan: Option<Plan>,
     now: DateTime<Utc>,
 ) {
-    let target = round_to_minute(cycle_end);
-    let existing_idx = snapshots
-        .iter()
-        .position(|s| round_to_minute(s.cycle_end) == target);
-    let should_fork = match (existing_idx, plan) {
-        (Some(i), Some(new_plan)) => matches!(snapshots[i].plan, Some(old) if old != new_plan),
-        _ => false,
+    let latest = latest_in_cycle(snapshots, cycle_end);
+    let row = match (latest, plan) {
+        (Some(i), Some(new)) if snapshots[i].plan.is_some_and(|old| old != new) => {
+            let target = round_to_minute(cycle_end);
+            snapshots
+                .iter()
+                .position(|s| s.plan == plan && round_to_minute(s.cycle_end) == target)
+        }
+        _ => latest,
     };
 
-    if should_fork {
-        snapshots.push(CycleSnapshot {
-            cycle_end,
-            utilization,
-            captured_at: now,
-            cost_at_calibration: cost,
-            plan,
-        });
-    } else if let Some(i) = existing_idx {
+    if let Some(i) = row {
         let existing = &mut snapshots[i];
         existing.cycle_end = cycle_end;
         existing.utilization = utilization;
@@ -1106,10 +1106,6 @@ fn apply_snapshot(
     }
 
     snapshots.sort_by_key(|s| s.cycle_end);
-    if snapshots.len() > 12 {
-        let excess = snapshots.len() - 12;
-        snapshots.drain(..excess);
-    }
 }
 
 fn save_snapshot(
@@ -1121,11 +1117,16 @@ fn save_snapshot(
 ) {
     let Some(path) = snapshot_path() else { return };
     if let Some(parent) = path.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
+        if let Err(e) = paths::create_private_dir(parent) {
             eprintln!("warning: failed to create snapshot dir: {e}");
         }
     }
 
+    // Start from the rows on disk: the load may have failed, or another run saved since.
+    let on_disk = read_on_disk(&path, &store.id);
+    if let Ok(on_disk) = &on_disk {
+        store.snapshots = account_history(on_disk, &store.id);
+    }
     apply_snapshot(
         &mut store.snapshots,
         cycle_end,
@@ -1135,9 +1136,13 @@ fn save_snapshot(
         Utc::now(),
     );
 
-    // Re-read + merge so we don't clobber other accounts' data on write.
-    let existing_data = fs::read_to_string(&path).unwrap_or_default();
-    let mut on_disk = parse_on_disk(&existing_data, &store.id);
+    let mut on_disk = match on_disk {
+        Ok(on_disk) => on_disk,
+        Err(e) => {
+            eprintln!("warning: snapshot not saved: {e:#}");
+            return;
+        }
+    };
     on_disk.accounts.insert(
         store.id.clone(),
         AccountSnapshots {
@@ -1159,31 +1164,37 @@ fn save_snapshot(
     }
 }
 
-/// Round to the nearest minute for stable matching — the API returns
-/// sub-second jitter in `resets_at` across calls.
+/// Round to the nearest minute for stable matching: across calls, `resets_at`
+/// jitters by up to a second around a full minute.
 fn round_to_minute(dt: DateTime<Utc>) -> DateTime<Utc> {
     use chrono::Timelike;
-    dt.with_nanosecond(0)
+    dt.checked_add_signed(Duration::seconds(30))
+        .unwrap_or(dt)
+        .with_nanosecond(0)
         .and_then(|d: DateTime<Utc>| d.with_second(0))
         .unwrap_or(dt)
 }
 
-fn find_snapshot(store: &SnapshotStore, cycle_end: DateTime<Utc>) -> Option<f64> {
+/// Index of the latest capture in a cycle, which has one row per plan.
+fn latest_in_cycle(snapshots: &[CycleSnapshot], cycle_end: DateTime<Utc>) -> Option<usize> {
     let target = round_to_minute(cycle_end);
-    // Prefer the most-recently-captured entry for this cycle: when a plan
-    // change forked the cycle into multiple rows, the newer one reflects
-    // current state.
-    store
-        .snapshots
+    snapshots
         .iter()
-        .filter(|s| round_to_minute(s.cycle_end) == target)
-        .max_by_key(|s| s.captured_at)
-        .map(|s| s.utilization)
+        .enumerate()
+        .filter(|(_, s)| round_to_minute(s.cycle_end) == target)
+        .max_by_key(|(_, s)| s.captured_at)
+        .map(|(i, _)| i)
 }
 
+fn find_snapshot(store: &SnapshotStore, cycle_end: DateTime<Utc>) -> Option<&CycleSnapshot> {
+    latest_in_cycle(&store.snapshots, cycle_end).map(|i| &store.snapshots[i])
+}
+
+/// The current cycle, continued from the latest capture. A row with a later end
+/// can be of another login that was live for a while.
 fn current_cycle_from_snapshots(store: &SnapshotStore) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-    let latest = store.snapshots.iter().max_by_key(|s| s.cycle_end)?;
-    let mut end = latest.cycle_end;
+    let latest = store.snapshots.iter().max_by_key(|s| s.captured_at)?;
+    let mut end = round_to_minute(latest.cycle_end);
     let now = Utc::now();
     while end <= now {
         end += Duration::days(7);
@@ -1439,12 +1450,10 @@ fn run_plan_mode(
 ) -> Result<()> {
     // Live profile is the source of truth; OAuth claims are the fallback.
     let Some(current) = live_plan.or_else(|| detect_plan(oauth)) else {
-        eprintln!(
-            "Unsupported subscription type: {:?}",
-            oauth.subscription_type
+        bail!(
+            "Unsupported subscription type '{}'. Plan recommendations only cover Claude Pro and Max (5x / 20x).",
+            oauth.subscription_type.as_deref().unwrap_or("unknown")
         );
-        eprintln!("Plan recommendations only cover Claude Pro and Max (5x / 20x).");
-        std::process::exit(1);
     };
 
     // Use completed cycles only — exclude the in-progress current cycle.
@@ -1669,7 +1678,7 @@ fn run_plan_mode(
 
     // Cycle table
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_content_arrangement(ContentArrangement::Dynamic);
     // Ascending tier order, regardless of which is current. Current keeps a
     // bare label; others get an "on " prefix so the user can still spot it.
@@ -1808,7 +1817,6 @@ pub fn run_all(
     records: &[UsageRecord],
     pricing: &dyn PricingMap,
     offline: bool,
-    live: bool,
 ) -> Result<()> {
     let registry = crate::accounts::load_registry("claude");
     if registry.accounts.is_empty() {
@@ -1846,13 +1854,12 @@ pub fn run_all(
                 &registry,
                 pricing,
                 offline,
-                live,
             )
         })
         .collect();
 
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_content_arrangement(ContentArrangement::Dynamic);
     table.set_header(vec![
         Cell::new("Account"),
@@ -1926,8 +1933,6 @@ pub fn run_all(
     println!("{table}");
     eprintln!();
     eprintln!("* = currently active. Run `tku sub --account <name>` for full details.");
-    let _ = live; // currently identical to default per-account behavior; kept
-                  // for parity with `tku sub` and a future force-refresh path.
 
     Ok(())
 }
@@ -1943,7 +1948,25 @@ fn records_owned_by<'a>(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Records of the active account and those no registered account owns;
+/// every record while no switch is logged.
+fn active_account_records<'a>(
+    records: impl Iterator<Item = &'a UsageRecord>,
+    registry: &crate::accounts::Registry,
+) -> Vec<&'a UsageRecord> {
+    let Some(active) = registry.latest_switch() else {
+        return records.collect();
+    };
+    records
+        .filter(|r| {
+            registry
+                .owner_of(r.account_uuid.as_deref(), r.timestamp)
+                .and_then(|name| registry.find_by_name(name))
+                .is_none_or(|owner| owner.id == active.id)
+        })
+        .collect()
+}
+
 fn gather_account_row(
     account: &crate::accounts::Account,
     is_active: bool,
@@ -1952,7 +1975,6 @@ fn gather_account_row(
     registry: &crate::accounts::Registry,
     pricing: &dyn PricingMap,
     offline: bool,
-    _live: bool,
 ) -> AccountRow {
     let account_records = records_owned_by(claude_records.iter().copied(), &account.name, registry);
 
@@ -2030,8 +2052,7 @@ fn gather_account_row(
 
     let seven_day = usage.as_ref().and_then(|u| u.seven_day.as_ref());
     let resets_at = seven_day
-        .and_then(|w| w.resets_at.as_ref())
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+        .and_then(UsageWindow::cycle_end)
         .or_else(|| cached_cycle.map(|(_, end)| end));
 
     let cost = match resets_at {
@@ -2759,14 +2780,14 @@ mod tests {
         };
         let mut old = weeks(0, 8);
         old.push(snap(
-            "2026-06-01T10:00:20Z",
+            "2026-06-01T09:59:59.8Z",
             "2026-05-30T10:00:00Z",
             30.0,
             Some(Plan::Pro),
         ));
         let mut new = weeks(8, 8);
         new.push(snap(
-            "2026-06-01T10:00:40Z",
+            "2026-06-01T10:00:00.2Z",
             "2026-05-31T10:00:00Z",
             40.0,
             Some(Plan::Pro),
@@ -2816,6 +2837,17 @@ mod tests {
         }
     }
 
+    fn unit_pricing() -> UnitPricing {
+        UnitPricing(crate::cost::ModelPricing {
+            input_cost_per_token: 1.0,
+            output_cost_per_token: 1.0,
+            cache_read_input_token_cost: None,
+            cache_creation_input_token_cost: None,
+            cache_creation_1h_input_token_cost: None,
+            supports_fast_mode: false,
+        })
+    }
+
     /// Offline row cost of `name` in `same_org_registry`, each record priced at 2.0, with a
     /// cached cycle around now for both accounts.
     fn row_cost(records: &[UsageRecord], name: &str) -> Option<f64> {
@@ -2833,17 +2865,8 @@ mod tests {
         let registry = crate::accounts::test_support::same_org_registry();
         let account = registry.find_by_name(name).unwrap();
         let refs: Vec<&UsageRecord> = records.iter().collect();
-        let pricing = UnitPricing(crate::cost::ModelPricing {
-            input_cost_per_token: 1.0,
-            output_cost_per_token: 1.0,
-            cache_read_input_token_cost: None,
-            cache_creation_input_token_cost: None,
-            cache_creation_1h_input_token_cost: None,
-            supports_fast_mode: false,
-        });
-        let row = gather_account_row(
-            account, false, None, &refs, &registry, &pricing, true, false,
-        );
+        let pricing = unit_pricing();
+        let row = gather_account_row(account, false, None, &refs, &registry, &pricing, true);
 
         drop(home);
         let _ = fs::remove_dir_all(&dir);
@@ -2871,10 +2894,10 @@ mod tests {
         let mut untagged = record(None, ts(5));
         untagged.message_id = "alice".into();
         let mut before_log = record(Some("acct-gone"), ts(-1));
-        before_log.message_id = "nobody".into();
+        before_log.message_id = "before-log".into();
         let records = [during_bob, untagged, before_log];
         assert_eq!(owned_ids(&records, "bob"), ["bob"]);
-        assert_eq!(owned_ids(&records, "alice"), ["alice"]);
+        assert_eq!(owned_ids(&records, "alice"), ["alice", "before-log"]);
     }
 
     #[test]
@@ -2883,5 +2906,264 @@ mod tests {
         let records = [record(Some("acct-gone"), Utc::now() - Duration::hours(1))];
         assert_eq!(row_cost(&records, "alice"), Some(2.0));
         assert_eq!(row_cost(&records, "bob"), Some(0.0));
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn jitter_around_the_hour_is_one_cycle() {
+        let before = at("2026-07-18T17:59:59.8Z");
+        let after = at("2026-07-18T18:00:00.2Z");
+        let mut snapshots = Vec::new();
+        let captured = at("2026-07-14T10:00:00Z");
+        apply_snapshot(&mut snapshots, before, 10.0, None, None, captured);
+        let later = captured + Duration::hours(1);
+        apply_snapshot(&mut snapshots, after, 20.0, None, None, later);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].utilization, 20.0);
+
+        let new_year = at("2027-01-01T00:00:00Z");
+        assert_eq!(round_to_minute(at("2026-12-31T23:59:59.8Z")), new_year);
+        assert_eq!(round_to_minute(at("2027-01-01T00:00:29.9Z")), new_year);
+        let max = DateTime::<Utc>::MAX_UTC;
+        assert!(max - round_to_minute(max) < Duration::minutes(1));
+    }
+
+    #[test]
+    fn stored_duplicate_cycles_merge_on_load() {
+        let dir = scratch_home("load");
+        let home = paths::TestHome::set(&dir);
+        let (early, late) = ("2026-07-18T16:59:59.9Z", "2026-07-18T17:00:00.4Z");
+        write_store(&[(
+            "acct-1",
+            vec![
+                snap(early, "2026-07-14T10:00:00Z", 74.0, Some(Plan::Max20x)),
+                snap(late, "2026-07-13T10:00:00Z", 46.0, Some(Plan::Max20x)),
+                snap(late, "2026-07-12T10:00:00Z", 90.0, Some(Plan::Pro)),
+                snap(late, "2026-07-12T11:00:00Z", 92.0, None),
+                snap(early, "2026-07-11T10:00:00Z", 5.0, None),
+                snap("2026-07-25T17:00:00Z", "2026-07-20T10:00:00Z", 7.0, None),
+            ],
+        )]);
+
+        let rows: Vec<_> = load_snapshots("acct-1")
+            .snapshots
+            .iter()
+            .map(|s| (s.plan, s.utilization))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some(Plan::Max20x), 74.0),
+                (Some(Plan::Pro), 92.0),
+                (None, 7.0)
+            ]
+        );
+
+        drop(home);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_third_capture_after_a_plan_change_does_not_fork() {
+        let cycle_end = at("2026-07-18T17:00:00Z");
+        let mut snapshots = Vec::new();
+        let mut capture = |hour, pct, plan| {
+            let now = at("2026-07-14T10:00:00Z") + Duration::hours(hour);
+            apply_snapshot(&mut snapshots, cycle_end, pct, None, plan, now);
+            let mut rows: Vec<_> = snapshots.iter().map(|s| (s.utilization, s.plan)).collect();
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            rows
+        };
+        let (max, pro) = (Some(Plan::Max5x), Some(Plan::Pro));
+        capture(0, 10.0, max);
+        capture(1, 50.0, pro);
+        assert_eq!(capture(2, 60.0, pro), [(10.0, max), (60.0, pro)]);
+        assert_eq!(capture(3, 65.0, None), [(10.0, max), (65.0, pro)]);
+        assert_eq!(capture(4, 20.0, max), [(20.0, max), (65.0, pro)]);
+    }
+
+    #[test]
+    fn history_is_not_capped() {
+        let mut snapshots = Vec::new();
+        for week in 0..30 {
+            let cycle_end = at("2026-01-01T10:00:00Z") + Duration::weeks(week);
+            let captured = cycle_end - Duration::days(1);
+            apply_snapshot(&mut snapshots, cycle_end, 1.0, None, None, captured);
+        }
+        assert_eq!(snapshots.len(), 30);
+        assert_eq!(merge_snapshots(snapshots, Vec::new()).len(), 30);
+    }
+
+    #[test]
+    fn sub_counts_only_the_active_account() {
+        use crate::accounts::test_support::{record, same_org_registry, ts};
+        let records = [
+            record(Some("acct-a@org-1"), ts(5)),
+            record(Some("acct-b@org-1"), ts(5)),
+            record(None, ts(1)),
+            record(None, ts(3)),
+        ];
+        let kept = |registry: &crate::accounts::Registry| -> Vec<usize> {
+            let kept = active_account_records(records.iter(), registry);
+            (0..records.len())
+                .filter(|&i| kept.iter().any(|r| std::ptr::eq(*r, &records[i])))
+                .collect()
+        };
+
+        let mut registry = same_org_registry();
+        assert_eq!(kept(&registry), [0, 3]);
+        registry.accounts.retain(|a| a.name == "alice");
+        assert_eq!(kept(&registry), [0, 1, 2, 3]);
+
+        let mut registry = same_org_registry();
+        registry.switch_log.clear();
+        assert_eq!(kept(&registry), [0, 1, 2, 3]);
+        assert_eq!(kept(&Default::default()), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn an_estimate_below_the_confirmed_value_fetches() {
+        let captured = at("2026-07-14T10:00:00Z");
+        let row = |utilization, cost| CycleSnapshot {
+            cost_at_calibration: cost,
+            ..snap(
+                "2026-07-18T17:00:00Z",
+                "2026-07-14T10:00:00Z",
+                utilization,
+                None,
+            )
+        };
+        let fetches = |utilization, cost, cost_now, minutes| {
+            let now = captured + Duration::minutes(minutes);
+            needs_fetch(Some(&row(utilization, cost)), cost_now, now)
+        };
+        assert!(fetches(20.0, Some(200.0), 180.0, 1));
+        assert!(!fetches(20.0, Some(200.0), 190.0, 1));
+        assert!(!fetches(20.0, Some(200.0), 200.0, 60));
+        assert!(fetches(20.0, Some(200.0), 300.0, 1));
+
+        for (utilization, cost) in [
+            (20.0, Some(0.0)),
+            (20.0, Some(-1.0)),
+            (20.0, None),
+            (0.0, Some(0.0)),
+            (1.0, Some(10.0)),
+        ] {
+            let cost_now = cost.unwrap_or(0.0);
+            assert!(!fetches(utilization, cost, cost_now, 1));
+            assert!(fetches(utilization, cost, cost_now, RECHECK_MINUTES));
+        }
+        assert!(needs_fetch(None, 0.0, captured));
+        assert!(fetches(1.0, Some(10.0), 10.0, -60));
+
+        assert!(may_fetch(false, false));
+        assert!(!may_fetch(false, true) && !may_fetch(true, false));
+    }
+
+    #[test]
+    fn an_estimate_is_never_below_the_confirmed_value() {
+        let end = "2026-07-18T17:00:00Z";
+        let store = SnapshotStore {
+            id: "a".into(),
+            snapshots: vec![CycleSnapshot {
+                cost_at_calibration: Some(200.0),
+                ..snap(end, "2026-07-14T10:00:00Z", 20.0, None)
+            }],
+        };
+        for (cost, shown) in [(100.0, 20.0), (300.0, 30.0)] {
+            let (pct, _) =
+                resolve_current_usage(None, &store, at(end), &[], &unit_pricing(), Some(cost));
+            assert_eq!(pct, Some(shown));
+        }
+    }
+
+    #[test]
+    fn the_latest_capture_decides_the_current_cycle() {
+        let now = Utc::now();
+        let row = |ends_in, captured_ago| {
+            snap(
+                &(now + Duration::hours(ends_in)).to_rfc3339(),
+                &(now - Duration::hours(captured_ago)).to_rfc3339(),
+                10.0,
+                None,
+            )
+        };
+        let store = SnapshotStore {
+            id: "a".into(),
+            snapshots: vec![row(48, 1), row(96, 5)],
+        };
+        let (_, end) = current_cycle_from_snapshots(&store).unwrap();
+        assert_eq!(end, round_to_minute(now + Duration::hours(48)));
+    }
+
+    #[test]
+    fn a_newer_store_version_is_not_read() {
+        let newer = r#"{"version":3,"accounts":{},"snapshots":[]}"#;
+        assert!(parse_store(newer, "a").is_err());
+    }
+
+    #[test]
+    fn jitter_does_not_move_the_shown_reset() {
+        for resets_at in ["2026-07-18T16:59:59.8Z", "2026-07-18T17:00:00.2Z"] {
+            let window = UsageWindow {
+                utilization: 1.0,
+                resets_at: Some(resets_at.into()),
+            };
+            assert_eq!(window.cycle_end(), Some(at("2026-07-18T17:00:00Z")));
+        }
+    }
+
+    #[test]
+    fn an_unreadable_history_is_not_overwritten() {
+        let dir = scratch_home("unreadable");
+        let home = paths::TestHome::set(&dir);
+        let path = snapshot_path().unwrap();
+        let cycle_end = at("2026-07-18T17:00:00Z");
+
+        fs::write(&path, b"{\"version\": 2, \"accounts\"").unwrap();
+        let mut store = load_snapshots("acct-1");
+        save_snapshot(cycle_end, 10.0, None, None, &mut store);
+        assert_eq!(fs::read(&path).unwrap(), b"{\"version\": 2, \"accounts\"");
+
+        let old = snap("2026-07-11T17:00:00Z", "2026-07-10T10:00:00Z", 5.0, None);
+        write_store(&[("acct-1", vec![old])]);
+        save_snapshot(cycle_end, 10.0, None, None, &mut store);
+        assert_eq!(read_store().accounts["acct-1"].snapshots.len(), 2);
+
+        drop(home);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_expired_token_shows_saved_usage() {
+        let dir = scratch_home("expired");
+        let home = paths::TestHome::set(&dir);
+        let now = Utc::now();
+        write_store(&[(
+            "acct-b@org-1",
+            vec![snap(
+                &(now + Duration::days(3)).to_rfc3339(),
+                &now.to_rfc3339(),
+                10.0,
+                None,
+            )],
+        )]);
+        let registry = crate::accounts::test_support::same_org_registry();
+        let stash = crate::accounts::stashed_creds_path("claude", "bob").unwrap();
+        fs::create_dir_all(stash.parent().unwrap()).unwrap();
+        let login = r#"{"claudeAiOauth":{"accessToken":"fake","expiresAt":1}}"#;
+        fs::write(&stash, login).unwrap();
+        let registry_file = paths::registry_file("claude").unwrap();
+        fs::write(registry_file, serde_json::to_string(&registry).unwrap()).unwrap();
+
+        let usd = ExchangeRate::usd();
+        let result = run(&usd, &[], &unit_pricing(), true, false, false, Some("bob"));
+
+        drop(home);
+        let _ = fs::remove_dir_all(&dir);
+        result.unwrap();
     }
 }

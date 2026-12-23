@@ -26,24 +26,19 @@ fn record_tokens(r: &UsageRecord) -> u64 {
     r.input_tokens + r.output_tokens + r.cache_creation_input_tokens + r.cache_read_input_tokens
 }
 
-/// Sum of capped inter-record gaps within each group, summed across groups.
-/// Records are grouped by an arbitrary key; the first record in a sorted
-/// group contributes zero (no predecessor).
-fn active_secs_by_group<K: std::hash::Hash + Eq>(
-    records: &[&UsageRecord],
-    cap_secs: i64,
-    key: impl Fn(&UsageRecord) -> K,
-) -> u64 {
-    let mut groups: HashMap<K, Vec<i64>> = HashMap::new();
+/// Sum of capped inter-record gaps within each session, summed across
+/// sessions. The first record of a session contributes zero (no predecessor).
+fn active_secs(records: &[&UsageRecord], cap_secs: i64) -> u64 {
+    let mut sessions: HashMap<&str, Vec<i64>> = HashMap::new();
     for r in records {
-        groups
-            .entry(key(r))
+        sessions
+            .entry(&r.session_id)
             .or_default()
             .push(r.timestamp.timestamp());
     }
 
     let mut total: i64 = 0;
-    for mut times in groups.into_values() {
+    for mut times in sessions.into_values() {
         times.sort_unstable();
         for pair in times.windows(2) {
             let gap = (pair[1] - pair[0]).max(0);
@@ -64,12 +59,11 @@ fn distinct_local_days(records: &[&UsageRecord]) -> u64 {
         .len() as u64
 }
 
-fn build_row<K: std::hash::Hash + Eq>(
+fn build_row(
     model: String,
     records: &[&UsageRecord],
     pricing: &dyn PricingMap,
     cap_secs: i64,
-    group_key: impl Fn(&UsageRecord) -> K,
 ) -> ModelBurnRow {
     let tokens: u64 = records.iter().map(|r| record_tokens(r)).sum();
 
@@ -83,7 +77,7 @@ fn build_row<K: std::hash::Hash + Eq>(
         }
     }
 
-    let active_secs = active_secs_by_group(records, cap_secs, group_key);
+    let active_secs = active_secs(records, cap_secs);
     let calendar_days = distinct_local_days(records);
 
     let tokens_per_min = if active_secs > 0 {
@@ -128,11 +122,7 @@ pub fn compute(
     // session only. Per-model active times therefore won't sum to the ALL row.
     let mut rows: Vec<ModelBurnRow> = by_model
         .into_iter()
-        .map(|(model, recs)| {
-            build_row(model.to_string(), &recs, pricing, cap_secs, |r| {
-                r.session_id.clone()
-            })
-        })
+        .map(|(model, recs)| build_row(model.to_string(), &recs, pricing, cap_secs))
         .collect();
 
     rows.sort_by(|a, b| {
@@ -143,12 +133,11 @@ pub fn compute(
             (None, None) => std::cmp::Ordering::Equal,
         }
         .then(b.tokens.cmp(&a.tokens))
+        .then_with(|| a.model.cmp(&b.model))
     });
 
     let all_refs: Vec<&UsageRecord> = records.iter().collect();
-    let total = build_row("ALL".to_string(), &all_refs, pricing, cap_secs, |r| {
-        r.session_id.clone()
-    });
+    let total = build_row("ALL".to_string(), &all_refs, pricing, cap_secs);
 
     BurnReport { rows, total }
 }
@@ -294,5 +283,17 @@ mod tests {
         assert_eq!(r.tokens, 14);
         assert_eq!(r.active_secs, 60);
         assert!(r.tokens_per_min.is_some());
+    }
+
+    #[test]
+    fn equal_rows_sort_by_model() {
+        let names = ["h", "c", "a", "g", "e", "b", "f", "d"];
+        let recs: Vec<UsageRecord> = names
+            .iter()
+            .map(|name| rec("s", name, "2026-01-01T00:00:00Z", 1))
+            .collect();
+        let report = compute(&recs, &pricing_for(&names), 5);
+        let models: Vec<&str> = report.rows.iter().map(|r| r.model.as_str()).collect();
+        assert_eq!(models, ["a", "b", "c", "d", "e", "f", "g", "h"]);
     }
 }

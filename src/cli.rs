@@ -25,7 +25,8 @@ pub struct Cli {
     #[arg(long, global = true, default_value = "table")]
     pub format: OutputFormat,
 
-    /// Use cached pricing only, don't fetch
+    /// Use cached pricing only, don't fetch. `account list` and `account current`
+    /// skip the profile API lookup
     #[arg(long, global = true)]
     pub offline: bool,
 
@@ -133,7 +134,7 @@ pub enum Command {
         #[arg(long)]
         full: bool,
         /// Minimum seconds between refreshes (debounce)
-        #[arg(long, default_value = "2")]
+        #[arg(long, default_value = "10")]
         interval: u64,
     },
     /// Show a bar chart of token usage over time
@@ -212,7 +213,8 @@ Reports by default and changes nothing. `--apply` rewrites in place: it splices
 the secret out of the raw bytes, re-parses the result and compares it to the
 original as a tree, and refuses to write unless every difference is explained by
 a redaction. Files modified in the last few minutes are skipped so a live
-session is never rewritten under itself.
+session is never rewritten under itself. `~/.claude.json` is reported but never
+rewritten, because Claude Code may be using it.
 
 Redaction is not rotation. A key found here already went to a model API and
 still exists in filesystem snapshots, in backups, and in the disk blocks the
@@ -230,7 +232,8 @@ undo for free if you want one."
         /// Exclude these categories or detector ids
         #[arg(long, value_delimiter = ',')]
         skip: Vec<String>,
-        /// Redact in place instead of only reporting
+        /// Redact in place instead of only reporting. Exits with 1 when a file that
+        /// holds a secret could not be redacted
         #[arg(long)]
         apply: bool,
         /// Treat files untouched for this many minutes as safe to rewrite (minimum 1)
@@ -245,10 +248,12 @@ undo for free if you want one."
         /// Show up to N occurrences per finding, with the exact before/after edit
         #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "3")]
         preview: Option<usize>,
-        /// Write every detected secret, in plaintext, to FILE as JSON (mode 0600)
+        /// Write every detected secret, in plaintext, to FILE as JSON (mode 0600), before
+        /// anything is redacted. FILE must not exist
         #[arg(long, value_name = "FILE")]
         export: Option<std::path::PathBuf>,
-        /// Ignore a finding from now on, by the fingerprint shown in the report
+        /// Ignore a finding from now on, by the fingerprint shown in the report. Covers
+        /// every full fingerprint that starts with it; at least 8 characters
         #[arg(long, conflicts_with = "apply", value_name = "FINGERPRINT")]
         allow: Option<String>,
         /// List every detector with its category and default state
@@ -320,7 +325,9 @@ in with the other one:
     /// Switch to a saved login (replaces the live Claude Code login)
     #[command(long_about = "Switch the active Claude login to <name>.
 
-Replaces the live Claude Code login with the saved copy. On macOS that is the
+Replaces the live Claude Code login with the saved copy. A live login that is
+not saved under any account is copied to a `.previous.credentials.json` file
+first, and the command that restores it is printed. On macOS the live login is the
 Keychain item `Claude Code-credentials`, which tku writes through the system
 `security` tool; the first run may show a Keychain access prompt.
 
@@ -349,15 +356,16 @@ Like `sudo`/`env`, exec runs whatever command you give after `--`; it does not\n
 launch claude implicitly. tku seeds the isolated dir from the stashed\n\
 credentials (and, by default, symlinks your shared\n\
 skills/plugins/agents/commands/CLAUDE.md into it), sets CLAUDE_CONFIG_DIR, runs\n\
-your command, and syncs any refreshed credentials back to the stash on exit.\n\
+your command, and syncs any refreshed credentials back to the stash while it\n\
+runs and on exit.\n\
 \n\
 On macOS the isolated session's credentials live in a per-session Keychain\n\
-item, which tku removes when the command exits.\n\
+item, which tku removes when the command exits, unless its login is saved\n\
+nowhere else.\n\
 \n\
 Refuses to run if <name> is already live (as the active ~/.claude login or\n\
 another running `exec`) because Claude's refresh tokens are single-use: two live\n\
-sessions sharing one login brick each other. To run two sessions of the same\n\
-account, add a second login with fresh credentials via `tku account add`.\n\
+sessions sharing one login brick each other.\n\
 \n\
 Examples:\n\
 \n\
@@ -368,15 +376,20 @@ Examples:\n\
 Session transcripts are kept out of the throwaway dir: `projects/` is a symlink\n\
 to ~/.local/share/tku/transcripts/claude/<account_id>/projects, so exec'd usage\n\
 survives logout and shows up in every tku report. --ephemeral discards the\n\
-credentials and config, not the transcripts.\n\
+credentials and config, not the transcripts. It keeps the dir and prints its path\n\
+when the login in it is saved nowhere else.\n\
 \n\
-Note: SIGKILLing the exec skips the final credential sync-back, so a token\n\
-rotated right before the kill lives only in the isolated session until next\n\
-launch."
+SIGTERM and SIGHUP are passed on to the command; tku syncs the credentials after\n\
+it ends. SIGKILLing the exec skips that, so a token rotated right before the kill\n\
+lives only in the isolated session until the next `exec` or `use` of <name>.\n\
+\n\
+Exit codes: that of the command, 128+n if signal n ended it, 127 if it was not\n\
+found, 126 if it could not be run, 1 for an error in tku itself."
     )]
     Exec {
         name: String,
-        /// Use a unique throwaway config dir, deleted on exit (transcripts persist)
+        /// Use a unique throwaway config dir, deleted on exit unless it holds an unsaved login
+        /// (transcripts persist)
         #[arg(long)]
         ephemeral: bool,
         /// Bare instance: skip the shared skills/plugins/agents/commands/CLAUDE.md

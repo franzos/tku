@@ -144,7 +144,7 @@ fn save_cached_rate(currency: &str, rate: f64) {
         return;
     };
     if let Some(parent) = path.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
+        if let Err(e) = paths::create_private_dir(parent) {
             eprintln!("warning: failed to create exchange cache dir: {e}");
         }
     }

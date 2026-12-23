@@ -5,7 +5,10 @@
 //! credential-shaped. The difference is `CredentialShape`, not entropy —
 //! source code is high-entropy too.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
+use std::sync::OnceLock;
 
 use aho_corasick::AhoCorasick;
 use anyhow::{bail, Context, Result};
@@ -86,11 +89,17 @@ impl Detector {
     }
 }
 
+pub const PRIVATE_KEY: &str = "private-key";
+
 /// PEM bodies are matched by header literal only and expanded by
-/// [`expand_pem`]: a `[\s\S]{0,20000}` body blows past the regex crate's
+/// [`private_key_ranges`]: a `[\s\S]{0,20000}` body blows past the regex crate's
 /// compiled-size limit, and even at `{0,2000}` it costs ~190x throughput.
-const PEM_BEGIN: &str = r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----";
-const PEM_MAX_BODY: usize = 8192;
+const PEM_BEGIN: &str =
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----";
+/// Longest body searched for the END marker.
+const PEM_WINDOW: usize = 64 * 1024;
+/// Shortest base64 run that counts as key material.
+const KEY_RUN_MIN: usize = 40;
 
 pub static DETECTORS: &[Detector] = &[
     Detector {
@@ -109,7 +118,7 @@ pub static DETECTORS: &[Detector] = &[
         id: "openai-key",
         category: Category::Secrets,
         default_on: true,
-        pattern: r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9]{32,}\b",
+        pattern: r"\bsk-(?:(?:proj|svcacct|service|admin)-[A-Za-z0-9_-]{40,}|(?:proj-|svcacct-|admin-)?[A-Za-z0-9]{32,}\b)",
         literals: &["sk-"],
         capture: 0,
         gate: Gate::Prefixed,
@@ -326,7 +335,7 @@ pub static DETECTORS: &[Detector] = &[
         mask: MaskStyle::Whole,
     },
     Detector {
-        id: "private-key",
+        id: PRIVATE_KEY,
         category: Category::Secrets,
         default_on: true,
         pattern: PEM_BEGIN,
@@ -347,11 +356,12 @@ pub static DETECTORS: &[Detector] = &[
         gate: Gate::PasswordLike,
         mask: MaskStyle::Whole,
     },
+    // A quoted name must end in the keyword: `"token_hash": "..."` holds a hash.
     Detector {
         id: "env-assign",
         category: Category::Secrets,
         default_on: true,
-        pattern: r#"(?i)\b[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|APIKEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|CLIENT_SECRET|CREDENTIAL)[A-Z0-9_]*\s*[=:]\s*["']?([^\s"',}]{20,200})"#,
+        pattern: r#"(?i)\b[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|APIKEY|API_KEY|ACCESS_KEY|PRIVATE_KEY|CLIENT_SECRET|CREDENTIAL)(?:[A-Z0-9_]*\s*[=:]\s*["']?|(?:_?ACCESS)?(?:_?KEY)?["']\s*:\s*["'])([^\s"',}]{20,200})"#,
         literals: &[
             "SECRET",
             "TOKEN",
@@ -673,7 +683,7 @@ pub static DETECTORS: &[Detector] = &[
         id: "header-secret",
         category: Category::Secrets,
         default_on: true,
-        pattern: r#"(?i)\b(?:authorization|proxy-authorization|x-api-key|x-auth-token|x-access-token|api-key|apikey)\s*:\s*(?:bearer|token|basic)?\s*["']?([A-Za-z0-9+/=_.~-]{20,})"#,
+        pattern: r#"(?i)\b(?:authorization|proxy-authorization|x-api-key|x-auth-token|x-access-token|api-key|apikey)["']?\s*:\s*["']?(?:bearer|token|basic)?\s*["']?([A-Za-z0-9+/=_.~-]{20,})"#,
         literals: &[
             "authorization",
             "x-api-key",
@@ -896,19 +906,6 @@ fn char_classes(s: &str) -> usize {
         .count()
 }
 
-/// `foo.bar.baz` — a member-access expression, never an opaque credential.
-fn is_member_access(s: &str) -> bool {
-    s.contains('.')
-        && s.split('.').all(|seg| {
-            !seg.is_empty()
-                && seg
-                    .bytes()
-                    .next()
-                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-                && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
-}
-
 fn is_snake_case(s: &str) -> bool {
     s.contains('_')
         && s.split('_').all(|seg| {
@@ -966,11 +963,6 @@ fn is_date_or_number(s: &str) -> bool {
     numeric || datey
 }
 
-const CODE_MARKERS: &[char] = &[
-    ':', '(', ')', '[', ']', '<', '>', '{', '}', ';', '!', '?', '@', '#', '&', '|', '*', '`', '~',
-    '%', '^', '"', '\'', ',', '\\', '$',
-];
-
 /// A URL userinfo password worth redacting.
 ///
 /// The position says "this is a password", but plenty of connection strings
@@ -1001,10 +993,7 @@ pub fn passes_credential_shape(v: &str) -> bool {
     {
         return false;
     }
-    if v.contains(CODE_MARKERS) {
-        return false;
-    }
-    if is_member_access(v) || is_snake_case(v) || is_camel_case(v) || is_word_slug(v) {
+    if is_snake_case(v) || is_camel_case(v) || is_word_slug(v) {
         return false;
     }
     if is_date_or_number(v) {
@@ -1076,7 +1065,7 @@ pub fn mask_credential_runs(s: &str) -> String {
     let mut last = 0;
     for m in rx.find_iter(s) {
         out.push_str(&s[last..m.start()]);
-        if passes_credential_shape(m.as_str()) {
+        if passes_credential_shape(m.as_str()) || is_key_material(m.as_str()) {
             out.push_str("[…]");
         } else {
             out.push_str(m.as_str());
@@ -1087,24 +1076,281 @@ pub fn mask_credential_runs(s: &str) -> String {
     out
 }
 
-/// Grow a `-----BEGIN … PRIVATE KEY-----` header match out to its END marker.
-/// Returns the header alone if no terminator is within [`PEM_MAX_BODY`].
-fn expand_pem(haystack: &str, start: usize, header_end: usize) -> usize {
-    let window_end = (header_end + PEM_MAX_BODY).min(haystack.len());
-    let window = &haystack[header_end..window_end];
-    match window.find("PRIVATE KEY") {
-        Some(rel) => {
-            let after = header_end + rel;
-            haystack[after..window_end]
-                .find("-----")
-                .map(|d| after + d + 5)
-                .unwrap_or(header_end)
+/// Case and digits tell key material from a git hash, which is as long.
+fn is_key_material(run: &str) -> bool {
+    let bytes = run.as_bytes();
+    bytes.len() >= KEY_RUN_MIN
+        && bytes.iter().any(u8::is_ascii_uppercase)
+        && bytes.iter().any(u8::is_ascii_lowercase)
+        && bytes.iter().any(u8::is_ascii_digit)
+        && !reads_as_path(run)
+}
+
+/// Words joined by slashes. Random base64 changes to a capital, or between letter
+/// and digit, at two bytes in five, words far less often.
+fn reads_as_path(run: &str) -> bool {
+    let turns: usize = run
+        .split('/')
+        .map(|segment| {
+            segment
+                .as_bytes()
+                .windows(2)
+                .filter(|w| {
+                    w[0].is_ascii_digit() != w[1].is_ascii_digit()
+                        || (w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+                })
+                .count()
+        })
+        .sum();
+    run.matches('/').count() >= 2 && turns * 6 < run.len()
+}
+
+/// A base64 line too short to be key material; the capital or the padding
+/// keeps ordinary lowercase words, hashes and paths out.
+fn is_short_key_line(run: &str) -> bool {
+    run.ends_with('=') || (run.bytes().any(|b| b.is_ascii_uppercase()) && !reads_as_path(run))
+}
+
+/// Encapsulated headers of RFC 1421 keys and armor headers of PGP blocks.
+const PEM_HEADERS: &[&str] = &[
+    "Proc-Type:",
+    "DEK-Info:",
+    "Version:",
+    "Comment:",
+    "Hash:",
+    "Charset:",
+    "MessageID:",
+];
+
+/// First lines every key of a type shares, `.` standing for a length that
+/// varies, and the length up to which such a line is public.
+const PUBLIC_PREAMBLES: &[(&str, usize)] = &[
+    ("b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9u", 70),
+    ("b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIA", 62),
+    ("MII...IBADANBgkqhkiG9w0BAQEFAASC", 50),
+    ("MI..AgEAMB.GByqGSM49AgEG", 47),
+    ("MII.....BgkqhkiG9w0BBQ0w", 48),
+    ("MIH.MF.GCSqGSIb3DQEFDT", 46),
+];
+
+fn is_public_preamble(run: &str) -> bool {
+    PUBLIC_PREAMBLES.iter().any(|(start, max)| {
+        run.len() <= *max
+            && start
+                .bytes()
+                .zip(run.bytes())
+                .all(|(s, r)| s == b'.' || s == r)
+    })
+}
+
+struct BodyLine<'a> {
+    /// The line without its file-name, line-number, quote or diff prefix.
+    text: &'a str,
+    /// The base64 characters and padding `text` starts with, as spelled.
+    run: &'a str,
+    /// `run` without JSON escapes.
+    base64: Cow<'a, str>,
+    /// Offset of `run` in the body.
+    start: usize,
+}
+
+impl BodyLine<'_> {
+    fn end(&self) -> usize {
+        self.start + self.run.len()
+    }
+
+    fn rest(&self) -> &str {
+        &self.text[self.run.len()..]
+    }
+
+    /// Nothing after the run but the punctuation of a string literal.
+    fn is_clean(&self) -> bool {
+        self.rest()
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '+' | '\\'))
+    }
+
+    /// The run is followed by the mark of a truncated output.
+    fn is_cut_off(&self) -> bool {
+        ["...", "\u{2026}", "["]
+            .iter()
+            .any(|mark| self.rest().starts_with(mark))
+    }
+
+    fn is_base64_only(&self) -> bool {
+        !self.run.is_empty() && self.is_clean()
+    }
+
+    /// Blank, a PEM header, or the `=XXXX` checksum of a PGP block.
+    fn is_filler(&self) -> bool {
+        (self.run.is_empty() && self.is_clean())
+            || PEM_HEADERS.iter().any(|h| self.text.starts_with(h))
+            || self.text.trim_end().strip_prefix('=').is_some_and(|sum| {
+                sum.len() == 4
+                    && sum
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            })
+    }
+}
+
+/// Undo the JSON escapes of `+`, `/` and `=`.
+fn unescape_base64(run: &str) -> Cow<'_, str> {
+    static ESCAPE: OnceLock<Regex> = OnceLock::new();
+    ESCAPE
+        .get_or_init(|| Regex::new(r"\\+(/|u002[BbFf]|u003[Dd])").unwrap())
+        .replace_all(run, |c: &regex::Captures| match &c[1] {
+            "u002B" | "u002b" => "+",
+            "u003D" | "u003d" => "=",
+            _ => "/",
+        })
+}
+
+/// Lines of a key body, split at real and at escaped line breaks.
+fn body_lines(body: &str) -> impl Iterator<Item = BodyLine<'_>> {
+    static BREAK: OnceLock<Regex> = OnceLock::new();
+    static PREFIX: OnceLock<Regex> = OnceLock::new();
+    static RUN: OnceLock<Regex> = OnceLock::new();
+    let line_break = BREAK.get_or_init(|| Regex::new(r"(?:\\+r)?\\+n|\r?\n").unwrap());
+    // `+` is base64 too, so a line that really starts with one loses it here.
+    let prefix = PREFIX.get_or_init(|| {
+        Regex::new(concat!(
+            r#"^\s*(?:[^\s"':]+[:-]\d+[:-]|[^\s"':]*\.[^\s"':]*[:-])?"#,
+            r#"(?:\d+(?:\\+t|[\s→│|:-]))?(?:\\+(?:[t"]|u002[Bb])|[\s→│|>+"'-])*"#
+        ))
+        .unwrap()
+    });
+    let base64 = RUN.get_or_init(|| {
+        Regex::new(r"^(?:[A-Za-z0-9+/]|\\+(?:/|u002[BbFf]))+(?:=|\\+u003[Dd])*").unwrap()
+    });
+
+    let next_break = move |from: usize| {
+        line_break
+            .find_at(body, from)
+            .map_or((body.len(), None), |m| (m.start(), Some(m.end())))
+    };
+    let mut from = Some(0);
+    let (mut line_end, mut next_line) = next_break(0);
+    std::iter::from_fn(move || {
+        let at = from?;
+        let start = at + prefix.find(&body[at..line_end]).map_or(0, |m| m.end());
+        let text = &body[start..line_end];
+        let run = base64.find(text).map_or("", |m| m.as_str());
+        let mut line = BodyLine {
+            text,
+            run,
+            base64: unescape_base64(run),
+            start,
+        };
+        // An unquoted shell variable prints the line breaks of a key as spaces.
+        if is_key_material(&line.base64) && line.rest().starts_with(' ') {
+            line.text = run;
+            from = Some(line.end() + 1);
+        } else {
+            from = next_line;
+            if let Some(next) = next_line {
+                (line_end, next_line) = next_break(next);
+            }
         }
-        None => {
-            let _ = start;
-            header_end
+        Some(line)
+    })
+}
+
+/// Whether `body`, the text between a BEGIN and its END, is a key and nothing else.
+fn is_key_body(body: &str) -> bool {
+    let lines: Vec<BodyLine> = body_lines(body).collect();
+    // A word on the same line as the markers is prose, not a short key.
+    let markers_stand_alone = lines.first().is_some_and(BodyLine::is_filler)
+        && lines.last().is_some_and(BodyLine::is_filler);
+    lines.iter().all(|l| l.is_filler() || l.is_base64_only())
+        && lines.iter().filter(|l| !l.is_filler()).any(|l| {
+            is_key_material(&l.base64) || (markers_stand_alone && is_short_key_line(&l.base64))
+        })
+}
+
+/// Consecutive lines of key material in `body`. The block that follows the
+/// header starts at 0. Blocks after other text count only when the body is
+/// `closed` by an END.
+fn key_blocks(body: &str, closed: bool) -> Vec<Range<usize>> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(Range<usize>, usize)> = None;
+    let mut gap = false;
+    for line in body_lines(body) {
+        let len = line.base64.len();
+        if is_key_material(&line.base64) && (line.is_clean() || (!gap && line.is_cut_off())) {
+            let start = open
+                .take()
+                .map_or(if gap { line.start } else { 0 }, |(block, _)| block.start);
+            open = Some((start..line.end(), len));
+            if line.is_clean() {
+                continue;
+            }
+        } else if let Some((block, width)) = &mut open {
+            if line.is_base64_only() && len < *width && is_short_key_line(&line.base64) {
+                block.end = line.end();
+            }
+        } else if line.is_filler() {
+            continue;
+        }
+        blocks.extend(open.take().map(|(block, _)| block));
+        gap = true;
+        if !closed {
+            break;
         }
     }
+    blocks.extend(open.map(|(block, _)| block));
+    blocks
+}
+
+/// The private key with the header `haystack[start..header_end]`: one range, or
+/// one per block of lines when other text interrupts it. Empty when no key
+/// material follows the header.
+fn private_key_ranges(haystack: &str, start: usize, header_end: usize) -> Vec<Range<usize>> {
+    let mut limit = (header_end + PEM_WINDOW).min(haystack.len());
+    while !haystack.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let window = &haystack[header_end..limit];
+    let window = &window[..window.find("-----BEGIN ").unwrap_or(window.len())];
+
+    let end_marker = haystack[start..header_end].replacen("BEGIN", "END", 1);
+    let end = window.find(&end_marker);
+    let body = &window[..end.unwrap_or(window.len())];
+    if end.is_some() && is_key_body(body) {
+        let whole = start..header_end + body.len() + end_marker.len();
+        return vec![whole];
+    }
+    let mut ranges = key_blocks(body, end.is_some());
+    for r in &mut ranges {
+        r.start = if r.start == 0 {
+            start
+        } else {
+            header_end + r.start
+        };
+        r.end += header_end;
+    }
+    // A header and a public preamble are the same in every key of the type.
+    ranges.retain(|r| !key_lines(&haystack[r.clone()]).is_empty());
+    ranges
+}
+
+/// The lines of a detected private key that identify it on their own, as
+/// spelled and without JSON escapes.
+pub fn key_lines(key: &str) -> Vec<String> {
+    let body = match key.strip_prefix("-----") {
+        Some(rest) => rest.split("-----").nth(1).unwrap_or_default(),
+        None => key,
+    };
+    let mut lines = Vec::new();
+    for line in body_lines(body) {
+        if is_key_material(&line.base64) && !is_public_preamble(&line.base64) {
+            if line.run != line.base64 {
+                lines.push(line.run.to_string());
+            }
+            lines.push(line.base64.into_owned());
+        }
+    }
+    lines
 }
 
 pub struct Hit {
@@ -1196,43 +1442,51 @@ impl Engine {
     /// prefilter is checked against.
     #[cfg(test)]
     fn scan_unfiltered(&self, haystack: &str, out: &mut Vec<Hit>) {
-        for idx in 0..self.dets.len() {
-            self.scan_with(idx, haystack, out);
-        }
+        self.scan_with(&(0..self.dets.len()).collect::<Vec<_>>(), haystack, out);
     }
 
     pub fn scan(&self, haystack: &str, out: &mut Vec<Hit>) {
-        for idx in self.candidates(haystack) {
-            self.scan_with(idx, haystack, out);
-        }
+        self.scan_with(&self.candidates(haystack), haystack, out);
     }
 
-    fn scan_with(&self, idx: usize, haystack: &str, out: &mut Vec<Hit>) {
-        let det = self.dets[idx];
-        let rx = &self.regexes[idx];
-
-        if det.id == "private-key" {
-            for m in rx.find_iter(haystack) {
-                let end = expand_pem(haystack, m.start(), m.end());
-                out.push(Hit {
-                    detector: det,
-                    value: haystack[m.start()..end].to_string(),
-                });
-            }
-            return;
-        }
-
-        if det.capture == 0 {
-            for m in rx.find_iter(haystack) {
-                self.push_gated(det, m.as_str(), out);
-            }
-        } else {
-            for caps in rx.captures_iter(haystack) {
-                if let Some(m) = caps.get(det.capture) {
-                    self.push_gated(det, m.as_str(), out);
+    fn scan_with(&self, detectors: &[usize], haystack: &str, out: &mut Vec<Hit>) {
+        let mut keys: Vec<Range<usize>> = Vec::new();
+        for &idx in detectors.iter().filter(|i| self.is_private_key(**i)) {
+            for m in self.regexes[idx].find_iter(haystack) {
+                for range in private_key_ranges(haystack, m.start(), m.end()) {
+                    out.push(Hit {
+                        detector: self.dets[idx],
+                        value: haystack[range.clone()].to_string(),
+                    });
+                    keys.push(range);
                 }
             }
         }
+
+        for &idx in detectors.iter().filter(|i| !self.is_private_key(**i)) {
+            let det = self.dets[idx];
+            let mut push = |m: regex::Match| {
+                // Sweeping a match inside a key would cut the key into pieces.
+                if !keys
+                    .iter()
+                    .any(|k| k.start <= m.start() && m.end() <= k.end)
+                {
+                    self.push_gated(det, m.as_str(), out);
+                }
+            };
+            if det.capture == 0 {
+                self.regexes[idx].find_iter(haystack).for_each(&mut push);
+            } else {
+                self.regexes[idx]
+                    .captures_iter(haystack)
+                    .filter_map(|caps| caps.get(det.capture))
+                    .for_each(&mut push);
+            }
+        }
+    }
+
+    fn is_private_key(&self, idx: usize) -> bool {
+        self.dets[idx].id == PRIVATE_KEY
     }
 
     fn push_gated(&self, det: &'static Detector, value: &str, out: &mut Vec<Hit>) {
@@ -1363,6 +1617,29 @@ pub fn resolve(
     Ok(selected)
 }
 
+/// A private key of random characters, one string per line: the header, `full`
+/// lines of 64, a shorter one, the footer.
+#[cfg(test)]
+pub(crate) fn fake_key(kind: &str, seed: u64, full: usize) -> Vec<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut x = seed;
+    let mut random = |n: usize| -> String {
+        (0..n)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ALPHABET[(x >> 58) as usize] as char
+            })
+            .collect()
+    };
+    let mut lines = vec![format!(concat!("-----BEG", "IN {}PRIVATE KEY-----"), kind)];
+    lines.extend((0..full).map(|_| random(64)));
+    lines.push(random(22) + "==");
+    lines.push(format!("-----END {kind}PRIVATE KEY-----"));
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1470,11 +1747,254 @@ mod tests {
     }
 
     #[test]
-    fn private_key_without_a_terminator_matches_only_the_header() {
-        let hits = scan_one("private-key", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg");
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].ends_with("-----"));
-        assert!(!hits[0].contains("MIIEv"));
+    fn a_header_without_key_material_is_not_a_finding() {
+        assert!(scan_one("private-key", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg").is_empty());
+    }
+
+    #[test]
+    fn a_long_key_is_redacted_whole() {
+        for kind in ["RSA ", "ENCRYPTED "] {
+            let key = fake_key(kind, 1, 400).join("\n");
+            let text = format!("cat id_rsa\n{key}\ndone\n");
+            assert!(key.len() > 3 * 8192);
+            assert!(scan_one("private-key", &text) == [key]);
+        }
+    }
+
+    #[test]
+    fn a_truncated_key_loses_its_body() {
+        let key = fake_key("OPENSSH ", 2, 30);
+        for (kept, rest) in [
+            (&key[..12], "\n\n[output truncated]"),
+            (&key[..12], "... 1200 more characters"),
+            (&key[..12], "\u{2026}"),
+            (&key[..12], "[truncated]"),
+            (&key[..32], "\nuser@host:~$ ls"),
+        ] {
+            let kept = kept.join("\n");
+            let hits = scan_one("private-key", &format!("{kept}{rest}"));
+            assert!(hits == [kept], "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_prefixed_key_is_one_value() {
+        let key = fake_key("", 3, 5);
+        let numbered = |sep: &str| -> Vec<String> {
+            let line = |(i, l): (usize, &String)| format!("{:>4}{sep}{l}", i + 9);
+            key.iter().enumerate().map(line).collect()
+        };
+        let prefixed =
+            |prefix: &str| -> Vec<String> { key.iter().map(|l| format!("{prefix}{l}")).collect() };
+        for lines in [
+            numbered("\u{2192}"),
+            numbered("\t"),
+            numbered("-"),
+            numbered(" | "),
+            numbered(" +"),
+            numbered("-")
+                .iter()
+                .map(|l| format!("certs/key.pem-{}", l.trim()))
+                .collect(),
+            numbered(":")
+                .iter()
+                .map(|l| format!("id_rsa:{}", l.trim()))
+                .collect(),
+            prefixed("certs/my-key.pem:"),
+            prefixed("> "),
+            prefixed("+"),
+            prefixed("-"),
+            prefixed("    "),
+            key.iter().map(|l| format!("  \"{l}\",")).collect(),
+        ] {
+            for sep in ["\n", "\r\n", "\\n", "\\r\\n", "\\\\n"] {
+                let text = lines.join(sep);
+                let hits = scan_one("private-key", &text);
+                assert_eq!(hits.len(), 1, "{:?} {sep:?}", lines[0]);
+                assert!(hits[0].starts_with(&key[0]) && hits[0].ends_with(&key[7]));
+                let found = key_lines(&hits[0]);
+                let expected: Vec<&str> = key[1..6]
+                    .iter()
+                    .map(|l| l.trim_start_matches('+'))
+                    .collect();
+                assert!(found == expected, "{:?} {sep:?}", lines[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn json_escapes_do_not_split_a_key() {
+        let mut key = fake_key("RSA ", 11, 6);
+        key[2].replace_range(20..22, "/+");
+        let plain = key.join("\\n");
+        for escaped in [
+            plain.replace('/', "\\/"),
+            plain
+                .replace('/', "\\u002F")
+                .replace('+', "\\u002B")
+                .replace('=', "\\u003D"),
+        ] {
+            let hits = scan_one("private-key", &format!("{{\"key\":\"{escaped}\"}}"));
+            assert!(hits == [escaped]);
+            let lines = key_lines(&hits[0]);
+            assert!(lines.contains(&key[2]));
+            assert!(lines.iter().any(|l| l.contains('\\')));
+        }
+    }
+
+    #[test]
+    fn a_gap_in_a_key_keeps_its_text_and_loses_the_lines_around_it() {
+        let key = fake_key("", 12, 10);
+        let head = key[..4].join("\n");
+        let tail = key[7..12].join("\n");
+        let text = format!("{head}\n... [3 lines truncated] ...\n{tail}\n{}", key[12]);
+        assert!(scan_one("private-key", &text) == [head, tail.clone()]);
+
+        let text = format!("{}\n[truncated]\n{tail}\n{}", key[0], key[12]);
+        assert!(scan_one("private-key", &text) == [tail]);
+    }
+
+    #[test]
+    fn a_public_preamble_is_swept_only_with_its_key() {
+        for first in [
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAACFwAAAAdzc2gtcn",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS",
+            "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj",
+            "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0w",
+            "MIIFNTBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQww",
+        ] {
+            let mut key = fake_key("OPENSSH ", 13, 3);
+            key[1] = first.to_string();
+            let whole = key.join("\n");
+            assert!(scan_one("private-key", &whole) == [whole.clone()]);
+            assert!(key_lines(&whole) == key[2..4], "{first}");
+            assert!(scan_one("private-key", &key[..2].join("\n")).is_empty());
+
+            key[1] = format!("{first}{}", &key[2][..30]);
+            assert_eq!(key_lines(&key.join("\n")).len(), 3, "{first}");
+        }
+    }
+
+    #[test]
+    fn a_key_with_headers_or_spaces_for_line_breaks_is_whole() {
+        let mut pem = fake_key("RSA ", 5, 8);
+        pem.insert(1, "Proc-Type: 4,ENCRYPTED".to_string());
+        pem.insert(2, "DEK-Info: AES-128-CBC,0123456789ABCDEF".to_string());
+        pem.insert(3, String::new());
+
+        let mut pgp = fake_key("PGP ", 6, 8);
+        pgp[0] = pgp[0].replace("KEY", "KEY BLOCK");
+        pgp[10] = pgp[10].replace("KEY", "KEY BLOCK");
+        pgp.insert(1, "Comment: a test key".to_string());
+        pgp.insert(2, String::new());
+        pgp.insert(12, "=aB3d".to_string());
+
+        let flat = fake_key("", 7, 8).join(" ");
+        for key in [pem.join("\n"), pgp.join("\n"), flat] {
+            let hits = scan_one("private-key", &format!("a {key} b"));
+            assert_eq!(key_lines(&key).len(), 8);
+            assert!(hits == [key]);
+        }
+    }
+
+    #[test]
+    fn two_headers_in_code_delete_nothing() {
+        for code in [
+            "if s.contains(\"-----BEGIN PRIVATE KEY-----\") {\n    parse(s)?;\n}\n\
+             if s.contains(\"-----BEGIN RSA PRIVATE KEY-----\") {\n    parse(s)?;\n}\n",
+            "a.rs:3:-----BEGIN PRIVATE KEY-----\nb.rs:9:-----BEGIN PRIVATE KEY-----\n",
+            "\"-----BEGIN PRIVATE KEY-----\";\n assertThatPkcs8KeyIsParsedWithSha256Digest();\n",
+        ] {
+            assert!(scan_one("private-key", code).is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn begin_and_end_constants_delete_nothing() {
+        for text in [
+            "const BEGIN: &str = \"-----BEGIN PRIVATE KEY-----\";\n\
+             const END: &str = \"-----END PRIVATE KEY-----\";\n",
+            "[\"-----BEGIN PRIVATE KEY-----\", \"-----END PRIVATE KEY-----\"]",
+            "between -----BEGIN PRIVATE KEY----- and -----END PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQ...\n-----END PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----",
+        ] {
+            assert!(scan_one("private-key", text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_hash_and_a_path_after_a_header_are_kept() {
+        let header = "-----BEGIN PRIVATE KEY-----";
+        let hash = "497aea0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f";
+        let path = "/home/user/Projects/Backend2/src/Handlers/AccountHandler";
+        for line in [hash, path] {
+            for text in [
+                format!("{header}\n{line}\n"),
+                format!("{header}\n{line}\nthe marker is -----END PRIVATE KEY-----\n"),
+            ] {
+                assert!(scan_one("private-key", &text).is_empty(), "{text}");
+            }
+            let key = fake_key("", 8, 3)[..4].join("\n");
+            assert!(scan_one("private-key", &format!("{key}\n{line}\n")) == [key]);
+        }
+    }
+
+    #[test]
+    fn multibyte_text_after_a_header_does_not_panic() {
+        // The window ends inside a character for two of the three shifts.
+        for shift in 0..3 {
+            let text = format!(
+                "-----BEGIN PRIVATE KEY-----{}{}",
+                "x".repeat(shift),
+                "\u{2192}".repeat(30_000)
+            );
+            assert!(scan_one("private-key", &text).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_match_inside_a_key_is_not_a_finding_of_its_own() {
+        let mut key = fake_key("", 9, 4);
+        key[2].replace_range(20..42, concat!("/AKIAQN", "PYDW3K2LMNOPQR/"));
+        let key = key.join("\n");
+        let engine = Engine::new(&resolve(&[], None, &[]).unwrap()).unwrap();
+        let mut out = Vec::new();
+        engine.scan(&key, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].value == key);
+    }
+
+    #[test]
+    fn project_keys_with_dashes_match_whole() {
+        for kind in ["proj", "svcacct", "service", "admin"] {
+            let key = format!("sk-{kind}-Ab3dEf_Gh1-jKlMnOpQr5tUvWxYz0-23456789_AbCdEfGhIj-");
+            assert_eq!(scan_one("openai-key", &format!("key: {key} end")), [key]);
+        }
+    }
+
+    #[test]
+    fn a_quoted_key_name_is_an_assignment() {
+        let value = "Pe0iF6vHGiPOq3Xk9dLm2FwZa7";
+        for (id, text) in [
+            ("env-assign", format!("{{\"client_secret\": \"{value}\"}}")),
+            (
+                "env-assign",
+                format!("{{\"SecretAccessKey\": \"{value}\"}}"),
+            ),
+            ("header-secret", format!("{{\"x-api-key\": \"{value}\"}}")),
+            (
+                "header-secret",
+                format!("{{'Authorization': 'Bearer {value}'}}"),
+            ),
+        ] {
+            assert_eq!(scan_one(id, &text), [value], "{text}");
+        }
+        let hashed = format!("{{\"token_hash\": \"{value}\"}}");
+        assert!(scan_one("env-assign", &hashed).is_empty());
     }
 
     #[test]

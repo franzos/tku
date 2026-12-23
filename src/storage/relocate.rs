@@ -77,7 +77,7 @@ fn pending() -> bool {
 
 fn run(progress: &Progress) -> Result<String> {
     let (cache, data) = dirs().ok_or_else(|| anyhow!("no cache or data dir"))?;
-    fs::create_dir_all(&data).with_context(|| format!("create {}", data.display()))?;
+    paths::create_private_dir(&data).with_context(|| format!("create {}", data.display()))?;
     let files = entries(&cache);
     let (mut moved, mut kept, mut bytes, mut left) = (Vec::new(), Vec::new(), 0, 0);
     for (i, (name, kind)) in files.iter().enumerate() {

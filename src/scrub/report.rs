@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use comfy_table::Table;
 
-use crate::scrub::ScrubOutcome;
+use crate::accounts::redact;
+use crate::output::printable;
+use crate::scrub::{Finding, ScrubOutcome};
 
 /// What actually removes the risk, per class. Scrubbing deletes local copies;
 /// it does not un-send a key that already went to a model API, and it cannot
@@ -38,8 +40,8 @@ pub(crate) fn rotation_hint(detector_id: &str) -> &'static str {
 
 /// Per-finding occurrence listing, shown instead of the summary table when
 /// `--preview` is given. Neither side of the diff contains the secret.
-fn print_preview(outcome: &ScrubOutcome) {
-    for f in &outcome.findings {
+fn print_preview(findings: &[&Finding]) {
+    for f in findings {
         let tag = if f.wide { "  [wide - not swept]" } else { "" };
         println!(
             "\n{} {}  {} site(s) in {} file(s){tag}",
@@ -48,12 +50,12 @@ fn print_preview(outcome: &ScrubOutcome) {
         for s in &f.sites {
             println!(
                 "  {}:{}  ({})",
-                crate::accounts::redact(&s.path),
+                printable(&redact(&s.path)),
                 s.line,
                 s.label
             );
-            println!("    - {}", s.before);
-            println!("    + {}", s.after);
+            println!("    - {}", printable(&s.before));
+            println!("    + {}", printable(&s.after));
         }
         if f.sites.is_empty() {
             println!("  (no site captured)");
@@ -64,13 +66,17 @@ fn print_preview(outcome: &ScrubOutcome) {
 pub fn print_table(outcome: &ScrubOutcome) {
     let gb = outcome.bytes_scanned as f64 / 1024.0 / 1024.0 / 1024.0;
 
-    let previewing = outcome.findings.iter().any(|f| !f.sites.is_empty());
+    // A key has up to fifty lines; they are counted below instead of listed.
+    let (lines, findings): (Vec<&Finding>, Vec<&Finding>) =
+        outcome.findings.iter().partition(|f| f.part_of.is_some());
+
+    let previewing = findings.iter().any(|f| !f.sites.is_empty());
     if previewing {
-        print_preview(outcome);
+        print_preview(&findings);
         println!();
     }
 
-    if outcome.findings.is_empty() {
+    if findings.is_empty() {
         println!(
             "no matches in {} files ({gb:.2} GB) for the detectors that ran",
             outcome.files_scanned
@@ -79,10 +85,10 @@ pub fn print_table(outcome: &ScrubOutcome) {
         if !previewing {
             let mut table = Table::new();
             table.set_header(vec!["CLASS", "MASKED", "FINGERPRINT", "SITES", "FILES", ""]);
-            for f in &outcome.findings {
+            for f in &findings {
                 table.add_row(vec![
                     f.detector_id.to_string(),
-                    f.masked.clone(),
+                    printable(&f.masked),
                     f.fp.clone(),
                     f.occurrences.to_string(),
                     f.files.to_string(),
@@ -97,7 +103,7 @@ pub fn print_table(outcome: &ScrubOutcome) {
         }
 
         let mut per_class: BTreeMap<&str, usize> = BTreeMap::new();
-        for f in &outcome.findings {
+        for f in &findings {
             *per_class.entry(f.detector_id).or_insert(0) += 1;
         }
         println!("\nRotate these. Redaction removes local copies only:");
@@ -107,9 +113,16 @@ pub fn print_table(outcome: &ScrubOutcome) {
 
         println!(
             "\n{} unique across {} files ({gb:.2} GB scanned)",
-            outcome.findings.len(),
+            findings.len(),
             outcome.files_scanned
         );
+        if !lines.is_empty() {
+            println!(
+                "{} private key line(s) are also redacted where they appear on their own, as in \
+                 patches; `--format json` lists them",
+                lines.len()
+            );
+        }
     }
 
     if !outcome.per_store.is_empty() {
@@ -145,20 +158,24 @@ pub fn print_table(outcome: &ScrubOutcome) {
     }
     if outcome.unreadable > 0 {
         println!(
-            "{} file(s) skipped as unreadable (not UTF-8)",
+            "{} file(s) skipped as unreadable or not UTF-8",
             outcome.unreadable
         );
     }
 
     for (path, why) in &outcome.failed {
-        eprintln!("left untouched: {} ({why})", crate::accounts::redact(path));
+        eprintln!(
+            "left untouched: {} ({})",
+            printable(&redact(path)),
+            printable(why)
+        );
     }
 
     if let Some((path, n)) = &outcome.exported {
         eprintln!(
             "wrote {n} secret(s) in plaintext to {} (mode 0600). Rotate them and delete it; \
              it is an undo map, not an archive.",
-            path.display()
+            printable(&path.display().to_string())
         );
     }
 
@@ -185,9 +202,10 @@ pub fn print_json(outcome: &ScrubOutcome) {
                 "occurrences": f.occurrences,
                 "files": f.files,
                 "wide": f.wide,
+                "part_of": f.part_of,
                 "rotate": rotation_hint(f.detector_id),
                 "sites": f.sites.iter().map(|s| serde_json::json!({
-                    "path": s.path,
+                    "path": s.path.to_string_lossy(),
                     "store": s.label,
                     "line": s.line,
                     "before": s.before,
@@ -208,6 +226,11 @@ pub fn print_json(outcome: &ScrubOutcome) {
         "oversize_skipped": outcome.oversize_skipped.len(),
         "unreadable": outcome.unreadable,
         "failed": outcome.failed.len(),
+        "failed_files": outcome
+            .failed
+            .iter()
+            .map(|(path, _)| path.to_string_lossy())
+            .collect::<Vec<_>>(),
         "per_store": outcome.per_store,
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());

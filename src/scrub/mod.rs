@@ -14,7 +14,8 @@ pub mod report;
 pub mod rewrite;
 pub mod state;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
@@ -23,6 +24,7 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 use walkdir::WalkDir;
 
+use crate::output::printable;
 use crate::providers::MAX_FILE_BYTES;
 use crate::scrub::detect::{Category, Detector, Engine};
 use crate::scrub::rewrite::{Matcher, Secret};
@@ -56,6 +58,8 @@ pub struct ScrubTarget {
     pub root: PathBuf,
     pub accept: Accept,
     pub label: &'static str,
+    /// Scanned even while live, never rewritten.
+    pub report_only: bool,
 }
 
 impl ScrubTarget {
@@ -64,14 +68,16 @@ impl ScrubTarget {
             root,
             accept: Accept::Ext(&["jsonl"]),
             label,
+            report_only: false,
         }
     }
 
-    pub fn json(root: PathBuf, label: &'static str) -> Self {
+    pub fn report_only(root: PathBuf, label: &'static str) -> Self {
         Self {
             root,
             accept: Accept::Ext(&["json"]),
             label,
+            report_only: true,
         }
     }
 
@@ -80,6 +86,7 @@ impl ScrubTarget {
             root,
             accept: Accept::AnyFile,
             label,
+            report_only: false,
         }
     }
 }
@@ -89,6 +96,7 @@ pub struct ScrubFile {
     pub path: PathBuf,
     pub kind: TargetKind,
     pub label: &'static str,
+    pub report_only: bool,
     /// Captured at discovery and re-checked immediately before the write.
     pub mtime: SystemTime,
     pub size: u64,
@@ -102,23 +110,25 @@ fn kind_for(path: &Path) -> TargetKind {
     }
 }
 
+/// Every target of every provider, missing ones included.
+fn all_targets() -> Vec<ScrubTarget> {
+    crate::providers::all_providers()
+        .iter()
+        .flat_map(|provider| provider.scrub_targets())
+        .collect()
+}
+
 pub fn collect_targets() -> Vec<ScrubTarget> {
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for provider in crate::providers::all_providers() {
-        for target in provider.scrub_targets() {
-            if !target.root.exists() {
-                continue;
-            }
-            // Claude resolves two roots (~/.claude and $XDG_CONFIG_HOME/claude);
-            // without this the sibling stores are registered twice.
-            let key = std::fs::canonicalize(&target.root).unwrap_or_else(|_| target.root.clone());
-            if seen.insert(key) {
-                out.push(target);
-            }
-        }
-    }
-    out
+    let mut targets = all_targets();
+    targets.retain(|target| {
+        // Claude resolves two roots (~/.claude and $XDG_CONFIG_HOME/claude);
+        // without this the sibling stores are registered twice.
+        target.root.exists()
+            && seen
+                .insert(std::fs::canonicalize(&target.root).unwrap_or_else(|_| target.root.clone()))
+    });
+    targets
 }
 
 fn is_live(mtime: SystemTime, stale_after: Duration) -> bool {
@@ -169,8 +179,13 @@ pub fn discover(
 
             // symlink_metadata, not is_file(): `~/.claude/debug/latest` is a
             // symlink, and renaming over it would destroy the link and leave
-            // the real file unredacted.
-            let Ok(meta) = std::fs::symlink_metadata(path) else {
+            // the real file unredacted. A report-only file is never renamed over.
+            let meta = if target.report_only {
+                std::fs::metadata(path)
+            } else {
+                std::fs::symlink_metadata(path)
+            };
+            let Ok(meta) = meta else {
                 continue;
             };
             if meta.file_type().is_symlink() {
@@ -205,7 +220,7 @@ pub fn discover(
             let Ok(mtime) = meta.modified() else {
                 continue;
             };
-            if is_live(mtime, stale_after) {
+            if !target.report_only && is_live(mtime, stale_after) {
                 d.live.push(path.to_path_buf());
                 continue;
             }
@@ -214,6 +229,7 @@ pub fn discover(
                 path: path.to_path_buf(),
                 kind: kind_for(path),
                 label: target.label,
+                report_only: target.report_only,
                 mtime,
                 size: meta.len(),
             });
@@ -235,7 +251,8 @@ fn scan_value(v: &serde_json::Value, engine: &Engine, out: &mut Vec<detect::Hit>
                     serde_json::Value::String(s) if detect::key_hints_at_credential(key) => {
                         // Re-scan as `key: value` so the contextual detectors see
                         // the label. Structured config puts it in the key, where
-                        // a leaf-only scan can never reach it.
+                        // a leaf-only scan can never reach it. Unquoted, because
+                        // `env-assign` is stricter about the ending of quoted names.
                         engine.scan(s, out);
                         engine.scan(&format!("{key}: {s}"), out);
                     }
@@ -348,7 +365,7 @@ fn extract_site(data: &str, value: &str, path: &Path, label: &'static str) -> Op
 /// Decoding matters for more than readability. In a raw `.jsonl` line a newline
 /// is the two bytes `\` `n`, so a detector's value capture runs straight through
 /// it and swallows the following key too; the resulting blob contains a
-/// backslash, trips the code-marker rejection, and the guard pass never sees the
+/// backslash, fails the credential shape gate, and the guard pass never sees the
 /// neighbouring secret it was supposed to mask.
 fn collect_sites(
     data: &str,
@@ -414,6 +431,14 @@ struct FileScan {
     unreadable: bool,
 }
 
+fn count_hits(hits: Vec<detect::Hit>) -> HashMap<String, (&'static Detector, usize)> {
+    let mut values = HashMap::new();
+    for hit in hits {
+        values.entry(hit.value).or_insert((hit.detector, 0)).1 += 1;
+    }
+    values
+}
+
 fn scan_file(file: &ScrubFile, engine: &Engine, preview: bool) -> FileScan {
     let Ok(data) = std::fs::read_to_string(&file.path) else {
         return FileScan {
@@ -425,6 +450,7 @@ fn scan_file(file: &ScrubFile, engine: &Engine, preview: bool) -> FileScan {
     };
     let bytes = data.len() as u64;
     let mut hits = Vec::new();
+    let mut raw_hits = Vec::new();
 
     match file.kind {
         TargetKind::Jsonl => {
@@ -437,19 +463,31 @@ fn scan_file(file: &ScrubFile, engine: &Engine, preview: bool) -> FileScan {
                 }
             }
         }
-        TargetKind::Json => match serde_json::from_str::<serde_json::Value>(&data) {
-            Ok(v) => scan_value(&v, engine, &mut hits),
-            Err(_) => engine.scan(&data, &mut hits),
-        },
-        TargetKind::PlainText => engine.scan(&data, &mut hits),
+        // The rewrite tells JSON from text by parsing, so the scan does too.
+        TargetKind::Json | TargetKind::PlainText => {
+            match serde_json::from_str::<serde_json::Value>(&data) {
+                Ok(v) => {
+                    scan_value(&v, engine, &mut hits);
+                    if file.kind == TargetKind::PlainText {
+                        engine.scan(&data, &mut raw_hits);
+                    }
+                }
+                Err(_) => engine.scan(&data, &mut hits),
+            }
+        }
     }
 
-    let mut values: HashMap<String, (&'static Detector, usize)> = HashMap::new();
-    for hit in hits {
-        values
-            .entry(hit.value)
-            .and_modify(|e| e.1 += 1)
-            .or_insert((hit.detector, 1));
+    let mut values = count_hits(hits);
+    // The raw text also holds object keys, duplicate keys and arrays of lines.
+    // Decoded, a hit has the value it has in the tree and is the same occurrence.
+    for hit in &mut raw_hits {
+        if let Ok(decoded) = serde_json::from_str(&format!("\"{}\"", hit.value)) {
+            hit.value = decoded;
+        }
+    }
+    for (value, (det, count)) in count_hits(raw_hits) {
+        let seen = values.entry(value).or_insert((det, 0));
+        seen.1 = seen.1.max(count);
     }
 
     // Guarded on `values`: collect_sites re-walks the file, and the
@@ -482,7 +520,33 @@ pub struct Options {
     pub export: Option<PathBuf>,
 }
 
-/// Refuse to write the export inside a directory scrub itself scans.
+/// Refuse an export path that is taken or inside a directory scrub itself scans.
+fn check_export_path(path: &Path, targets: &[ScrubTarget]) -> Result<()> {
+    let shown = printable(&path.display().to_string());
+    // Not `exists()`, which reports a dangling symlink as free.
+    if std::fs::symlink_metadata(path).is_ok() {
+        anyhow::bail!("refusing to overwrite {shown}: it may be the undo map of an earlier run");
+    }
+    if resolve_name(&std::path::absolute(path)?).is_none() {
+        anyhow::bail!("cannot write {shown}: its directory does not exist");
+    }
+    if !export_path_is_safe(path, targets) {
+        anyhow::bail!(
+            "refusing to write {shown} inside a directory scrub scans: the next run would \
+             detect the export and, with --apply, redact your own undo map"
+        );
+    }
+    Ok(())
+}
+
+/// `path` with its directory resolved, whether or not `path` itself exists.
+/// `None` when the directory does not.
+fn resolve_name(path: &Path) -> Option<PathBuf> {
+    let dir = std::fs::canonicalize(path.parent()?).ok()?;
+    Some(dir.join(path.file_name()?))
+}
+
+/// Whether `path` is outside every directory scrub scans.
 ///
 /// Otherwise the next run detects the export, reports its own output as
 /// findings, and — with `--apply` — redacts the undo map.
@@ -504,24 +568,22 @@ fn export_path_is_safe_from(path: &Path, base: &Path, targets: &[ScrubTarget]) -
     } else {
         base.join(path)
     };
-    let abs = joined
-        .parent()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .unwrap_or(joined);
+    let abs = resolve_name(&joined).unwrap_or(joined);
     // Only containment matters: a file is scanned when it sits inside a root.
     // Writing to a parent of a root is fine.
     !targets.iter().any(|t| {
         std::fs::canonicalize(&t.root)
-            .map(|root| abs.starts_with(&root))
-            .unwrap_or(false)
+            .ok()
+            .or_else(|| resolve_name(&t.root))
+            .is_some_and(|root| abs.starts_with(root))
     })
 }
 
 /// Write the plaintext secret inventory.
 ///
 /// Doubles as an undo map: every entry pairs the value with the exact
-/// replacement written into the transcripts, so restoring one is a search for
-/// its `[REDACTED:…]` marker.
+/// replacement the sweep writes, so restoring one is a search for its
+/// `[REDACTED:…]` marker. Written and synced before the sweep starts.
 fn write_export(path: &Path, entries: &[(String, &Finding)], applied: bool) -> Result<()> {
     let secrets: Vec<serde_json::Value> = entries
         .iter()
@@ -541,17 +603,26 @@ fn write_export(path: &Path, entries: &[(String, &Finding)], applied: bool) -> R
         .collect();
 
     let doc = serde_json::json!({
-        "note": "Plaintext secrets. Every entry pairs `value` with the `replacement` \
-                 written into your transcripts, so this is also an undo map: search for \
-                 the replacement, restore the value. Rotate these and delete this file.",
+        "note": "Plaintext secrets, written before anything is redacted. Every entry pairs \
+                 `value` with the `replacement` that `--apply` puts in its place, so this is \
+                 also an undo map: search for the replacement, restore the value. Entries \
+                 with `swept` false and files tku left alone keep the value. Rotate these \
+                 and delete this file.",
         "applied": applied,
         "count": secrets.len(),
         "secrets": secrets,
     });
 
     let data = serde_json::to_vec_pretty(&doc)?;
-    crate::atomic_write::atomic_write(path, &data, Some(0o600))
-        .with_context(|| format!("failed to write {}", path.display()))
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    crate::atomic_write::create_synced(path, &data, 0o600)
+        .and_then(|()| crate::atomic_write::sync_dir(dir.unwrap_or(Path::new("."))))
+        .with_context(|| {
+            format!(
+                "failed to write {}, nothing was redacted",
+                printable(&path.display().to_string())
+            )
+        })
 }
 
 /// One occurrence, rendered for display. Neither side contains the secret.
@@ -573,6 +644,8 @@ pub struct Finding {
     pub files: usize,
     /// Reported but excluded from the sweep for exceeding `--max-spread`.
     pub wide: bool,
+    /// Fingerprint of the private key this value is a line of.
+    pub part_of: Option<String>,
     pub sites: Vec<PreviewSite>,
 }
 
@@ -587,7 +660,10 @@ pub struct ScrubOutcome {
     pub oversize_skipped: Vec<PathBuf>,
     pub symlinks_skipped: Vec<PathBuf>,
     pub unreadable: usize,
+    /// Files that hold a secret the sweep covers and were not rewritten.
     pub failed: Vec<(PathBuf, String)>,
+    /// Report-only files that hold findings, and how many.
+    pub report_only: Vec<(PathBuf, usize)>,
     /// Files scanned per store label, so the report can show that e.g.
     /// file-history was actually reached and not silently empty.
     pub per_store: BTreeMap<&'static str, usize>,
@@ -599,6 +675,38 @@ struct ValueStat {
     detector: &'static Detector,
     occurrences: usize,
     files: usize,
+    part_of: Option<String>,
+}
+
+/// Count one file's occurrences of `value`.
+fn add_stat(
+    stats: &mut BTreeMap<String, ValueStat>,
+    value: String,
+    detector: &'static Detector,
+    count: usize,
+    part_of: Option<String>,
+) {
+    match stats.entry(value) {
+        Entry::Vacant(e) => {
+            e.insert(ValueStat {
+                detector,
+                occurrences: count,
+                files: 1,
+                part_of,
+            });
+        }
+        Entry::Occupied(mut e) => {
+            let s = e.get_mut();
+            s.occurrences += count;
+            s.files += 1;
+            // A key line is swept however widely a contextual detector saw it.
+            if s.detector.spread_limited() && !detector.spread_limited() {
+                s.detector = detector;
+            }
+            // A value detected in its own right is reported as such.
+            s.part_of = s.part_of.take().zip(part_of).map(|(a, b)| a.min(b));
+        }
+    }
 }
 
 /// How many files each candidate *appears* in, byte-exact.
@@ -612,9 +720,9 @@ fn count_value_spread(
     files: &[ScrubFile],
     values: &[String],
     progress: Option<Progress>,
-) -> HashMap<String, usize> {
+) -> Result<HashMap<String, usize>> {
     if values.is_empty() {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
 
     let mut patterns = Vec::new();
@@ -628,9 +736,7 @@ fn count_value_spread(
             owner.push(i);
         }
     }
-    let Ok(ac) = aho_corasick::AhoCorasick::new(&patterns) else {
-        return HashMap::new();
-    };
+    let ac = aho_corasick::AhoCorasick::new(&patterns)?;
 
     let done = AtomicUsize::new(0);
     let total = files.len();
@@ -639,7 +745,7 @@ fn count_value_spread(
         .map(|f| {
             let mut seen = vec![false; values.len()];
             if let Ok(data) = std::fs::read_to_string(&f.path) {
-                for m in ac.find_iter(&data) {
+                for m in ac.find_overlapping_iter(&data) {
                     seen[owner[m.pattern().as_usize()]] = true;
                 }
             }
@@ -662,7 +768,7 @@ fn count_value_spread(
             counts[i] += 1;
         }
     }
-    values.iter().cloned().zip(counts).collect()
+    Ok(values.iter().cloned().zip(counts).collect())
 }
 
 /// Scrub anything credential-shaped out of preview context.
@@ -736,6 +842,9 @@ pub fn run(opts: &Options, state: &ScrubState, progress: Option<Progress>) -> Re
     let engine = Engine::new(&dets)?;
 
     let targets = collect_targets();
+    if let Some(path) = &opts.export {
+        check_export_path(path, &all_targets())?;
+    }
     let discovery = discover(&targets, opts.stale_after, progress);
     let files = discovery.files;
 
@@ -776,11 +885,18 @@ pub fn run(opts: &Options, state: &ScrubState, progress: Option<Progress>) -> Re
         })
         .collect();
 
-    let flagged: Vec<bool> = scans.iter().map(|s| !s.values.is_empty()).collect();
-    let allowed = state.allowed_set();
+    let sweep: Vec<(&ScrubFile, bool)> = files
+        .iter()
+        .zip(&scans)
+        .filter(|(f, s)| !f.report_only && !s.unreadable)
+        .map(|(f, s)| (f, !s.values.is_empty()))
+        .collect();
+    let allowed = state.allowed();
+    let mut report_only: Vec<(&ScrubFile, Vec<String>)> = Vec::new();
     let mut stats: BTreeMap<String, ValueStat> = BTreeMap::new();
+    let mut allowed_keys: BTreeSet<String> = BTreeSet::new();
     let mut raw_sites: HashMap<String, Vec<RawSite>> = HashMap::new();
-    for mut scan in scans {
+    for (file, mut scan) in files.iter().zip(scans) {
         outcome.bytes_scanned += scan.bytes;
         if scan.unreadable {
             outcome.unreadable += 1;
@@ -792,21 +908,65 @@ pub fn run(opts: &Options, state: &ScrubState, progress: Option<Progress>) -> Re
                 slot.push(site);
             }
         }
+        if file.report_only {
+            report_only.push((file, scan.values.keys().cloned().collect()));
+        }
+        let mut lines: HashMap<String, (&'static Detector, String, usize)> = HashMap::new();
         for (value, (det, count)) in scan.values {
-            if allowed.contains(state.fingerprint(&value).as_str()) {
+            let fp = state.fingerprint(&value);
+            let is_key = det.id == detect::PRIVATE_KEY;
+            if allowed.contains(&fp) {
+                if is_key {
+                    allowed_keys.insert(value);
+                }
                 continue;
             }
-            stats
-                .entry(value)
-                .and_modify(|s| {
-                    s.occurrences += count;
-                    s.files += 1;
-                })
-                .or_insert(ValueStat {
-                    detector: det,
-                    occurrences: count,
-                    files: 1,
-                });
+            if is_key {
+                let key = fingerprint::short(&fp);
+                // A block of one line equals that line.
+                for line in detect::key_lines(&value)
+                    .into_iter()
+                    .filter(|l| *l != value)
+                {
+                    let slot = lines
+                        .entry(line)
+                        .or_insert_with(|| (det, key.to_string(), 0));
+                    slot.2 += count;
+                    // Keys come in random order, and copies of a key share lines.
+                    if key < slot.1.as_str() {
+                        slot.1 = key.to_string();
+                    }
+                }
+            }
+            add_stat(&mut stats, value, det, count, None);
+        }
+        for (line, (det, key, count)) in lines {
+            if !allowed.contains(&state.fingerprint(&line)) {
+                add_stat(&mut stats, line, det, count, Some(key));
+            }
+        }
+    }
+
+    // Another copy of an allowlisted key, numbered or cut short, has a
+    // fingerprint of its own but the same lines.
+    let in_allowed_key = |line: &str| allowed_keys.iter().any(|k| k.contains(line));
+    if !allowed_keys.is_empty() {
+        stats.retain(|value, s| {
+            if s.part_of.is_some() {
+                return !in_allowed_key(value);
+            }
+            let lines = match s.detector.id {
+                detect::PRIVATE_KEY => detect::key_lines(value),
+                _ => Vec::new(),
+            };
+            lines.is_empty() || !lines.iter().all(|l| in_allowed_key(l))
+        });
+    }
+
+    for (file, values) in report_only {
+        let held = values.iter().filter(|v| stats.contains_key(*v)).count();
+        if held > 0 {
+            outcome.report_only.push((file.path.clone(), held));
         }
     }
 
@@ -819,7 +979,7 @@ pub fn run(opts: &Options, state: &ScrubState, progress: Option<Progress>) -> Re
         .filter(|(_, s)| s.detector.spread_limited())
         .map(|(v, _)| v.clone())
         .collect();
-    let corpus_spread = count_value_spread(&files, &spread_candidates, progress);
+    let corpus_spread = count_value_spread(&files, &spread_candidates, progress)?;
 
     let is_wide = |value: &str, s: &ValueStat| {
         s.detector.spread_limited()
@@ -847,6 +1007,7 @@ pub fn run(opts: &Options, state: &ScrubState, progress: Option<Progress>) -> Re
                 .unwrap_or(stat.files)
                 .max(stat.files),
             wide,
+            part_of: stat.part_of.clone(),
             sites: match &guard {
                 Some(g) => raw_sites
                     .remove(value)
@@ -867,14 +1028,24 @@ pub fn run(opts: &Options, state: &ScrubState, progress: Option<Progress>) -> Re
         }
     }
 
+    let matcher = Matcher::new(&secrets)?;
+
+    // Before the sweep: a redaction without its undo entry cannot be reverted.
+    if let Some(path) = &opts.export {
+        // Paired at construction, so this cannot drift when `findings` is sorted.
+        let entries: Vec<(String, &Finding)> =
+            plaintext.iter().cloned().zip(findings.iter()).collect();
+        write_export(path, &entries, opts.apply)?;
+        outcome.exported = Some((path.clone(), entries.len()));
+    }
+
     // Pass 2 — sweep. Needs the complete value set, so it is a real barrier.
     if opts.apply && !secrets.is_empty() {
-        let matcher = Matcher::new(&secrets)?;
+        let total = sweep.len();
         let written = AtomicUsize::new(0);
-        let results: Vec<(PathBuf, Result<bool>)> = files
+        let results: Vec<(PathBuf, Result<bool>)> = sweep
             .par_iter()
-            .zip(flagged.par_iter())
-            .map(|(f, &flagged)| {
+            .map(|&(f, flagged)| {
                 let out = (
                     f.path.clone(),
                     rewrite_file(f, &matcher, opts.stale_after, flagged),
@@ -897,21 +1068,6 @@ pub fn run(opts: &Options, state: &ScrubState, progress: Option<Progress>) -> Re
         }
     }
 
-    if let Some(path) = &opts.export {
-        if !export_path_is_safe(path, &targets) {
-            anyhow::bail!(
-                "refusing to write {} inside a directory scrub scans: the next run would \
-                 detect the export and, with --apply, redact your own undo map",
-                path.display()
-            );
-        }
-        // Paired at construction, so this cannot drift when `findings` is sorted.
-        let entries: Vec<(String, &Finding)> =
-            plaintext.iter().cloned().zip(findings.iter()).collect();
-        write_export(path, &entries, opts.apply)?;
-        outcome.exported = Some((path.clone(), entries.len()));
-    }
-
     findings.sort_by(|a, b| {
         a.detector_id
             .cmp(b.detector_id)
@@ -922,21 +1078,29 @@ pub fn run(opts: &Options, state: &ScrubState, progress: Option<Progress>) -> Re
     Ok(outcome)
 }
 
-/// Returns true when the file was rewritten. `flagged` marks a file the scan
-/// found a value in, which a no-op sweep must then prove is gone.
+/// Returns true when the file was rewritten, false when it needed no rewrite or
+/// is gone. `flagged` marks a file the scan found a value in, which a no-op
+/// sweep must then prove is gone.
 fn rewrite_file(
     file: &ScrubFile,
     matcher: &Matcher,
     stale_after: Duration,
     flagged: bool,
 ) -> Result<bool> {
-    let data = match std::fs::read_to_string(&file.path) {
-        Ok(d) => d,
-        // Already counted as unreadable during the scan; reporting it again as
-        // a rewrite failure would double-count the same four files.
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
+    match try_rewrite_file(file, matcher, stale_after, flagged) {
+        // A stale temp file goes when its target is rewritten first.
+        Err(_) if file.path.try_exists().is_ok_and(|found| !found) => Ok(false),
+        res => res,
+    }
+}
+
+fn try_rewrite_file(
+    file: &ScrubFile,
+    matcher: &Matcher,
+    stale_after: Duration,
+    flagged: bool,
+) -> Result<bool> {
+    let data = std::fs::read_to_string(&file.path)?;
     let jsonl = matches!(file.kind, TargetKind::Jsonl);
     let Some(out) = rewrite::rewrite_text(&data, matcher, jsonl)? else {
         if flagged {
@@ -976,7 +1140,7 @@ fn rewrite_file(
     // window in which an idle session can wake up and append.
     let path = &file.path;
     let (size, mtime) = (meta.len(), meta.modified().ok());
-    crate::atomic_write::atomic_write_checked(path, out.as_bytes(), mode, || {
+    crate::atomic_write::atomic_write_checked(path, out.as_bytes(), mode, mtime, || {
         let now = std::fs::symlink_metadata(path)?;
         if now.len() != size || now.modified().ok() != mtime {
             return Err(std::io::Error::new(
@@ -1075,6 +1239,7 @@ mod tests {
             path: path.clone(),
             kind: TargetKind::Jsonl,
             label: "test",
+            report_only: false,
             mtime: meta.modified().unwrap(),
             size: meta.len(),
         };
@@ -1158,6 +1323,7 @@ mod tests {
             path: path.clone(),
             kind: TargetKind::Jsonl,
             label: "test",
+            report_only: false,
             mtime: meta.modified().unwrap(),
             size: meta.len(),
         };
@@ -1234,6 +1400,7 @@ mod tests {
                     occurrences: *count,
                     files: 1,
                     wide: false,
+                    part_of: None,
                     sites: Vec::new(),
                 },
             ));
@@ -1385,16 +1552,436 @@ mod tests {
                     .contains_key("Hunter2Pass")
             })
             .count();
-        let spread = count_value_spread(&d.files, &["Hunter2Pass".to_string()], None);
+        let values = ["Hunter2Pass", "the Hunter2Pass build"].map(String::from);
+        let spread = count_value_spread(&d.files, &values, None).unwrap();
 
         assert_eq!(detected, 4, "detected only where the URL is");
         assert_eq!(spread["Hunter2Pass"], 24, "but present in every file");
+        assert_eq!(spread["the Hunter2Pass build"], 20, "also around a shorter");
         assert!(
             spread["Hunter2Pass"] > 5,
             "corpus spread must exceed --max-spread so the sweep is held back"
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Runs scrub over `files`, written below `~/.claude/projects` of a scratch
+    /// home, and returns the outcome, the files and the export.
+    fn scrub_home(
+        tag: &str,
+        files: &[(&str, String)],
+        state: &ScrubState,
+    ) -> (ScrubOutcome, Vec<String>, serde_json::Value) {
+        let home = scratch(tag);
+        let _env = crate::paths::TestHome::set(&home);
+        let root = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&root).unwrap();
+        for (name, text) in files {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let export = home.join("undo.json");
+        let outcome = run(&apply_to(&export), state, None).unwrap();
+        let after = files
+            .iter()
+            .map(|(name, _)| std::fs::read_to_string(root.join(name)).unwrap())
+            .collect();
+        let undo = serde_json::from_str(&std::fs::read_to_string(&export).unwrap()).unwrap();
+        std::fs::remove_dir_all(&home).ok();
+        (outcome, after, undo)
+    }
+
+    fn apply_to(export: &Path) -> Options {
+        Options {
+            only: None,
+            skip: Vec::new(),
+            apply: true,
+            stale_after: Duration::ZERO,
+            max_spread: 5,
+            include_wide: false,
+            preview: 0,
+            export: Some(export.to_path_buf()),
+        }
+    }
+
+    const AWS_ID: &str = concat!("AKIAQN", "PYDW3K2LMNOPQR");
+
+    /// A scratch home with one transcript that holds `AWS_ID`.
+    fn with_secret_transcript(tag: &str, f: impl FnOnce(&Path, &Path)) {
+        crate::storage::with_scratch_home(tag, || {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let transcript = home.join(".claude/projects/p/s.jsonl");
+            std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            std::fs::write(&transcript, format!("{{\"a\":\"{AWS_ID}\"}}\n")).unwrap();
+            f(&home, &transcript);
+        });
+    }
+
+    fn holds_secret(path: &Path) -> bool {
+        std::fs::read_to_string(path).unwrap().contains(AWS_ID)
+    }
+
+    #[test]
+    fn a_failed_export_changes_nothing() {
+        with_secret_transcript("export-fails", |home, transcript| {
+            for name in ["missing/undo.json", ".claude/history.jsonl"] {
+                let progress = |_: &str, _: usize, _: usize| panic!("scanned before refusing");
+                let export = home.join(name);
+                assert!(run(&apply_to(&export), &test_state(), Some(&progress)).is_err());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let locked = home.join("locked");
+                std::fs::create_dir(&locked).unwrap();
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+                let export = locked.join("undo.json");
+                assert!(run(&apply_to(&export), &test_state(), None).is_err());
+            }
+            assert!(holds_secret(transcript));
+
+            let export = home.join("undo.json");
+            run(&apply_to(&export), &test_state(), None).unwrap();
+            assert!(holds_secret(&export) && !holds_secret(transcript));
+        });
+    }
+
+    #[test]
+    fn an_existing_export_is_kept() {
+        with_secret_transcript("export-exists", |home, transcript| {
+            let file = home.join("undo.json");
+            std::fs::write(&file, "earlier").unwrap();
+            let mut taken = vec![file.clone()];
+            #[cfg(unix)]
+            {
+                let link = home.join("link.json");
+                std::os::unix::fs::symlink(home.join("nowhere"), &link).unwrap();
+                taken.push(link);
+            }
+            for export in &taken {
+                let scanned = std::sync::atomic::AtomicBool::new(false);
+                let progress = |_: &str, _: usize, _: usize| scanned.store(true, Ordering::Relaxed);
+                let result = run(&apply_to(export), &test_state(), Some(&progress));
+                assert!(result.is_err(), "{}", export.display());
+                assert!(!scanned.into_inner(), "refused only after the scan");
+
+                // The path can be taken between the check and the write.
+                assert!(write_export(export, &[], true).is_err());
+                assert!(export.symlink_metadata().is_ok());
+            }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "earlier");
+            assert!(!home.join("nowhere").exists());
+            assert!(holds_secret(transcript));
+            let left = std::fs::read_dir(home).unwrap().flatten();
+            assert!(left
+                .into_iter()
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        });
+    }
+
+    #[test]
+    fn claude_json_is_reported_and_never_rewritten() {
+        const ONLY_HERE: &str = concat!("AKIAQN", "PYDW3K2LMNOPQS");
+        let body = format!(r#"{{"mcpServers":{{"x":{{"env":["{AWS_ID}","{ONLY_HERE}"]}}}}}}"#);
+        let check = |home: &Path, transcript: &Path, real: &Path| {
+            let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+            let file = std::fs::File::options().write(true).open(transcript);
+            file.unwrap().set_modified(hour_ago).unwrap();
+            let opts = Options {
+                stale_after: Duration::from_secs(300),
+                ..apply_to(&home.join("undo.json"))
+            };
+            let outcome = run(&opts, &test_state(), None).unwrap();
+
+            assert_eq!(std::fs::read_to_string(real).unwrap(), body);
+            assert!(!holds_secret(transcript));
+            assert_eq!(outcome.report_only, [(home.join(".claude.json"), 2)]);
+            assert!(outcome.failed.is_empty() && outcome.live_skipped.is_empty());
+            assert!(outcome.symlinks_skipped.is_empty());
+            assert_eq!((outcome.findings.len(), outcome.files_rewritten), (2, 1));
+            let shared = test_state().fingerprint(AWS_ID);
+            let shared = outcome.findings.iter().find(|f| f.full_fp == shared);
+            assert_eq!(shared.map(|f| (f.files, f.occurrences)), Some((2, 2)));
+        };
+        with_secret_transcript("claude-json", |home, transcript| {
+            let config = home.join(".claude.json");
+            std::fs::write(&config, &body).unwrap();
+            check(home, transcript, &config);
+        });
+        #[cfg(unix)]
+        with_secret_transcript("claude-json-link", |home, transcript| {
+            let real = home.join("dotfiles.json");
+            std::fs::write(&real, &body).unwrap();
+            std::os::unix::fs::symlink(&real, home.join(".claude.json")).unwrap();
+            check(home, transcript, &real);
+        });
+    }
+
+    #[test]
+    fn an_allowed_short_fingerprint_is_ignored() {
+        let key = detect::fake_key("", 5, 3);
+        let files = [
+            ("s.jsonl", format!("{{\"a\":\"{AWS_ID}\"}}\n")),
+            ("k.jsonl", patch_line(&key) + "\n"),
+            (
+                "w.jsonl",
+                serde_json::json!({ "k": key.join("\n") }).to_string(),
+            ),
+        ];
+        let full = [AWS_ID, &key.join("\n")].map(|v| test_state().fingerprint(v));
+        let allow = |len: usize| ScrubState {
+            allow: full.iter().map(|f| f[..len].to_string()).collect(),
+            ..test_state()
+        };
+
+        for len in [8, 20, 64] {
+            let (outcome, after, _) = scrub_home("allow-short", &files, &allow(len));
+            assert_eq!(outcome.findings.len(), 0, "{len} characters");
+            assert!(files.iter().zip(&after).all(|((_, before), a)| before == a));
+        }
+        let (outcome, after, _) = scrub_home("allow-shorter", &files, &allow(7));
+        assert!(!outcome.findings.is_empty());
+        assert!(!after[0].contains(AWS_ID));
+
+        let mut state = allow(8);
+        assert!(!state.allow_hash(&full[0]) && !state.allow_hash(&full[0][..9]));
+        assert_eq!(state.allow.len(), 2);
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_not_a_failure() {
+        let mtime = SystemTime::now();
+        let file = ScrubFile {
+            path: std::env::temp_dir().join("tku-scrub-no-such-file.jsonl"),
+            kind: TargetKind::Jsonl,
+            label: "test",
+            report_only: false,
+            mtime,
+            size: 1,
+        };
+        let matcher = Matcher::new(&[]).unwrap();
+        assert!(!rewrite_file(&file, &matcher, Duration::ZERO, true).unwrap());
+    }
+
+    #[test]
+    fn exec_dirs_have_their_own_prompt_history() {
+        with_secret_transcript("exec-history", |home, _| {
+            let dir = crate::paths::spawn_dir("claude").unwrap().join("work");
+            std::fs::create_dir_all(&dir).unwrap();
+            let history = dir.join("history.jsonl");
+            std::fs::write(&history, format!("{{\"a\":\"{AWS_ID}\"}}\n")).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(home.join(".claude/projects"), dir.join("projects"))
+                .unwrap();
+
+            let outcome = run(&apply_to(&home.join("undo.json")), &test_state(), None).unwrap();
+            assert!(!holds_secret(&history));
+            assert_eq!(outcome.files_scanned, 2);
+        });
+    }
+
+    #[test]
+    fn openclaw_scans_only_its_sessions() {
+        crate::storage::with_scratch_home("openclaw-targets", || {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let agent = home.join(".openclaw/agents/main");
+            std::fs::create_dir_all(&agent).unwrap();
+            for name in ["auth-profiles.json", "s.jsonl"] {
+                std::fs::write(agent.join(name), "{}").unwrap();
+            }
+            let found = discover(&collect_targets(), Duration::ZERO, None).files;
+            let paths: Vec<PathBuf> = found.into_iter().map(|f| f.path).collect();
+            assert_eq!(paths, [agent.join("s.jsonl")]);
+        });
+    }
+
+    fn test_state() -> ScrubState {
+        ScrubState {
+            salt: "test".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn patch_line(lines: &[String]) -> String {
+        let added: Vec<String> = lines.iter().map(|l| format!("+{l}")).collect();
+        serde_json::json!({ "structuredPatch": [{ "lines": added }] }).to_string()
+    }
+
+    #[test]
+    fn patch_lines_of_a_key_are_swept() {
+        let key = detect::fake_key("RSA ", 1, 25);
+        let input = format!(
+            "{}\n{}\n",
+            serde_json::json!({ "newString": key.join("\n") }),
+            patch_line(&key)
+        );
+        let (outcome, after, _) = scrub_home("patch", &[("s.jsonl", input)], &test_state());
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        let lines: Vec<&str> = after[0].lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].matches("[REDACTED:private-key:").count(), 1);
+        assert_eq!(lines[1].matches("[REDACTED:private-key:").count(), 25);
+        for line in &key[1..26] {
+            assert!(!after[0].contains(line.trim_start_matches('+')));
+        }
+        let own: HashSet<&str> = outcome
+            .findings
+            .iter()
+            .filter(|f| f.part_of.is_some())
+            .map(|f| f.fp.as_str())
+            .collect();
+        assert_eq!(own.len(), 25);
+        assert_eq!(outcome.findings.len(), 26);
+    }
+
+    #[test]
+    fn the_undo_map_restores_patch_lines() {
+        let key = detect::fake_key("", 2, 6);
+        let numbered: Vec<String> = key
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!("{:>6}\u{2192}{l}", i + 1))
+            .collect();
+        let service_account = serde_json::json!({ "private_key": key.join("\n") }).to_string();
+        let jsonl = [
+            serde_json::json!({ "originalFile": key.join("\n") }).to_string(),
+            serde_json::json!({ "crlf": key.join("\r\n") }).to_string(),
+            serde_json::json!({ "stdout": service_account }).to_string(),
+            serde_json::json!({ "read": numbered.join("\n") }).to_string(),
+            patch_line(&key),
+        ]
+        .join("\n");
+        let files = [
+            ("s.jsonl", jsonl),
+            ("key.json", service_account.clone()),
+            ("copy.txt", format!("cat key.json\n{service_account}\n")),
+            ("key.txt", format!("before\n{}\nafter\n", key.join("\n"))),
+        ];
+        let (outcome, after, undo) = scrub_home("undo", &files, &test_state());
+
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        let entries = undo["secrets"].as_array().unwrap();
+        let markers: HashSet<&str> = entries
+            .iter()
+            .map(|e| e["replacement"].as_str().unwrap())
+            .collect();
+        assert_eq!(markers.len(), entries.len());
+
+        for ((name, before), after) in files.iter().zip(&after) {
+            for line in &key[1..7] {
+                assert!(!after.contains(line.as_str()), "{name}");
+            }
+            assert_eq!(
+                after.lines().count() < before.lines().count(),
+                *name == "key.txt"
+            );
+            let mut restored = after.clone();
+            for e in entries {
+                let value = e["value"].as_str().unwrap();
+                let forms = rewrite::encoded_forms(value);
+                let form = if name.contains(".json") {
+                    forms.last().unwrap()
+                } else {
+                    &forms[0]
+                };
+                restored = restored.replace(e["replacement"].as_str().unwrap(), form);
+            }
+            assert!(restored == *before, "{name} is not restored");
+        }
+    }
+
+    #[test]
+    fn plain_text_that_parses_as_json_is_scanned_as_text_too() {
+        const A: &str = concat!("AKIAQN", "PYDW3K2LMNOPQR");
+        const B: &str = concat!("AKIAQN", "PYDW3K2LMNOPQS");
+        let key = detect::fake_key("", 14, 5);
+        let source: Vec<String> = key.iter().map(|l| format!("{l}\n")).collect();
+        let short: Vec<&str> = vec![&key[0], "MIIEvQIBADANBg", &key[7]];
+        let pretty = |v: &serde_json::Value| serde_json::to_string_pretty(v).unwrap();
+        let files = [
+            ("notebook", pretty(&serde_json::json!({ "source": source }))),
+            ("duplicate", format!(r#"{{"a":"{A}","a":"x"}}"#)),
+            ("object-key", format!(r#"{{"{B}":1}}"#)),
+            (
+                "one-string",
+                pretty(&serde_json::json!({ "k": key.join("\n") })),
+            ),
+            ("short-array", pretty(&serde_json::json!(short))),
+        ];
+        let (outcome, after, _) = scrub_home("plain-json", &files, &test_state());
+
+        for line in &key[1..6] {
+            assert!(!after[0].contains(line.trim_start_matches('+')));
+        }
+        assert!(!after[1].contains(A));
+        assert!(after[2] == files[2].1 && after[4] == files[4].1);
+        let mut failed: Vec<&str> = outcome
+            .failed
+            .iter()
+            .filter_map(|(path, _)| path.file_name()?.to_str())
+            .collect();
+        failed.sort_unstable();
+        assert_eq!(failed, ["object-key", "short-array"]);
+
+        let whole = test_state().fingerprint(&key.join("\n"));
+        let found = outcome.findings.iter().find(|f| f.full_fp == whole);
+        assert_eq!(found.unwrap().occurrences, 1);
+        assert_eq!(
+            outcome
+                .findings
+                .iter()
+                .filter(|f| f.part_of.is_none())
+                .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn a_json_key_labels_its_value() {
+        let engine = Engine::new(&detect::resolve(&[], None, &[]).unwrap()).unwrap();
+        let found = |json: serde_json::Value| {
+            let mut hits = Vec::new();
+            scan_value(&json, &engine, &mut hits);
+            hits.len()
+        };
+        let token = "Qq9Rr8Ss7Tt6Uu5Vv4Ww3Xx2Yy1Zz0";
+        for name in [
+            "Authorization",
+            "x-api-key",
+            "ACME_API_KEY",
+            "API_KEY_PROD",
+            "secret_key_base",
+        ] {
+            assert_eq!(found(serde_json::json!({ name: token })), 1, "{name}");
+        }
+        let bearer = format!("Bearer {token}");
+        assert_eq!(found(serde_json::json!({ "Authorization": bearer })), 1);
+    }
+
+    #[test]
+    fn an_allowlisted_key_keeps_its_lines() {
+        let key = detect::fake_key("EC ", 3, 4);
+        let other = detect::fake_key("EC ", 4, 4);
+        let numbered: Vec<String> = key.iter().map(|l| format!("7\t{l}")).collect();
+        let input = [
+            serde_json::json!({ "a": key.join("\n") }).to_string(),
+            serde_json::json!({ "b": numbered.join("\n") }).to_string(),
+            serde_json::json!({ "c": key[..3].join("\n") }).to_string(),
+            patch_line(&key),
+        ]
+        .join("\n");
+        let files = [
+            ("s.jsonl", input.clone()),
+            ("o.txt", format!("{}\n", other.join("\n"))),
+        ];
+        let mut state = test_state();
+        state.allow_hash(&state.fingerprint(&key[..].join("\n")));
+        let (outcome, after, _) = scrub_home("allow", &files, &state);
+
+        assert!(after[0] == input, "an allowlisted key was changed");
+        assert!(!after[1].contains(&other[1]));
+        assert_eq!(outcome.findings.len(), 5);
     }
 
     #[test]
@@ -1409,6 +1996,7 @@ mod tests {
             path: path.clone(),
             kind: TargetKind::Jsonl,
             label: "test",
+            report_only: false,
             mtime: meta.modified().unwrap(),
             size: meta.len(),
         };
@@ -1464,6 +2052,8 @@ mod tests {
         }])
         .unwrap();
         assert!(rewrite_file(&d.files[0], &matcher, Duration::from_secs(0), true).unwrap());
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(mtime, d.files[0].mtime);
 
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(!after.contains(KEY));

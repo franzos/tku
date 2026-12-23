@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::{bail, Context, Result};
@@ -34,8 +34,10 @@ impl SqliteStorage {
         let conn = match paths::sqlite_db_file() {
             Some(path) => {
                 if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    let _ = paths::create_private_dir(parent);
                 }
+                // On failure sqlite reports why; an existing database keeps its mode.
+                let _ = create_private(&path);
                 Connection::open(&path).context("Failed to open sqlite database")?
             }
             None => Connection::open_in_memory().context("Failed to open in-memory sqlite")?,
@@ -63,8 +65,8 @@ impl SqliteStorage {
                         "db.quarantine-{}",
                         chrono::Utc::now().format("%Y%m%d%H%M%S")
                     ));
-                    match conn.execute("VACUUM INTO ?1", params![aside.to_string_lossy()]) {
-                        Ok(_) => eprintln!(
+                    match vacuum_into(&conn, &aside) {
+                        Ok(()) => eprintln!(
                             "tku: {} uses schema v{version}, which this build recreates. \
                              Copied it to {} first — `tku cache import-sqlite --db {}` \
                              merges those records into the bitcode cache.",
@@ -259,15 +261,39 @@ pub(crate) fn has_legacy_files(path: &Path) -> bool {
     }
 }
 
+/// Create the empty file `path` with mode 0600, which sqlite accepts as a new
+/// database and copies to its `-wal` and `-shm`.
+fn create_private(path: &Path) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path).map(drop)
+}
+
+/// Copy `conn`'s database to the new file `to`.
+fn vacuum_into(conn: &Connection, to: &Path) -> Result<()> {
+    create_private(to)?;
+    if let Err(e) = conn.execute("VACUUM INTO ?1", params![to.to_string_lossy()]) {
+        let _ = std::fs::remove_file(to);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// Copy the database at `path` to the new file `to`, read-only, and sync it.
 pub(crate) fn backup(path: &Path, to: &Path) -> Result<()> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open {} read-only", path.display()))?;
-    conn.execute("VACUUM INTO ?1", params![to.to_string_lossy()])
+    // The final name appears only once the copy is complete: its presence means "backed up".
+    let tmp = super::relocate::with_suffix(to, ".tmp");
+    let _ = std::fs::remove_file(&tmp);
+    vacuum_into(&conn, &tmp)
         .with_context(|| format!("copy {} to {}", path.display(), to.display()))?;
-    std::fs::File::open(to)
+    std::fs::File::open(&tmp)
         .and_then(|f| f.sync_all())
-        .with_context(|| format!("sync {}", to.display()))?;
+        .and_then(|()| std::fs::rename(&tmp, to))
+        .with_context(|| format!("write {}", to.display()))?;
     crate::atomic_write::sync_dir(to.parent().unwrap_or(Path::new(".")))?;
     Ok(())
 }
@@ -291,7 +317,10 @@ fn load_or_warn(
     match load_file(conn, file_id, mtime_secs, size) {
         Ok(cf) => Some(cf),
         Err(e) => {
-            eprintln!("tku: sqlite file {path} not readable ({e}); left as it is");
+            eprintln!(
+                "tku: sqlite file {} not readable ({e}); left as it is",
+                crate::output::printable(path)
+            );
             None
         }
     }
@@ -660,6 +689,27 @@ impl Storage for SqliteStorage {
             }
         };
 
+        if records.is_empty() {
+            match tx.execute(
+                "UPDATE files SET mtime_secs = ?3, size = ?4
+                  WHERE provider = ?1 AND path = ?2
+                    AND EXISTS (SELECT 1 FROM records r WHERE r.file_id = files.file_id)",
+                params![provider, key, mtime, size as i64],
+            ) {
+                Ok(0) => {}
+                Ok(_) => {
+                    if let Err(e) = tx.commit() {
+                        eprintln!("tku: sqlite commit failed: {e}");
+                    }
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("tku: sqlite update file failed: {e}");
+                    return;
+                }
+            }
+        }
+
         // Delete old records and sealed fingerprints for this file (if it existed before)
         for table in ["records", "sealed"] {
             if let Err(e) = tx.execute(
@@ -670,6 +720,7 @@ impl Storage for SqliteStorage {
                 params![provider, key],
             ) {
                 eprintln!("tku: sqlite delete {table} failed: {e}");
+                return;
             }
         }
 
@@ -686,6 +737,7 @@ impl Storage for SqliteStorage {
         // A reused file_id can still carry sealed rows of a file an older build deleted.
         if let Err(e) = tx.execute("DELETE FROM sealed WHERE file_id = ?1", params![file_id]) {
             eprintln!("tku: sqlite delete sealed failed: {e}");
+            return;
         }
 
         if let Err(e) = insert_rows(&tx, file_id, &records) {
@@ -698,12 +750,7 @@ impl Storage for SqliteStorage {
         }
     }
 
-    fn prune(&mut self, provider: &str, existing: &[PathBuf]) {
-        let known: HashSet<String> = existing
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-
+    fn prune(&mut self, provider: &str) {
         let paths: Vec<String> = self
             .conn
             .prepare("SELECT path FROM files WHERE provider = ?1")
@@ -713,31 +760,26 @@ impl Storage for SqliteStorage {
             })
             .unwrap_or_default();
 
-        if let Ok(tx) = self.conn.transaction() {
-            for path in &paths {
-                if !known.contains(path) {
-                    for table in ["records", "sealed"] {
-                        if let Err(e) = tx.execute(
-                            &format!(
-                                "DELETE FROM {table} WHERE file_id IN
-                                    (SELECT file_id FROM files WHERE provider = ?1 AND path = ?2)"
-                            ),
-                            params![provider, path],
-                        ) {
-                            eprintln!("tku: sqlite prune {table} failed: {e}");
-                        }
-                    }
-                    if let Err(e) = tx.execute(
-                        "DELETE FROM files WHERE provider = ?1 AND path = ?2",
+        let res = self.conn.transaction().and_then(|tx| {
+            for path in paths.iter().filter(|p| super::source_is_gone(p)) {
+                for table in ["records", "sealed"] {
+                    tx.execute(
+                        &format!(
+                            "DELETE FROM {table} WHERE file_id IN
+                                (SELECT file_id FROM files WHERE provider = ?1 AND path = ?2)"
+                        ),
                         params![provider, path],
-                    ) {
-                        eprintln!("tku: sqlite prune file failed: {e}");
-                    }
+                    )?;
                 }
+                tx.execute(
+                    "DELETE FROM files WHERE provider = ?1 AND path = ?2",
+                    params![provider, path],
+                )?;
             }
-            if let Err(e) = tx.commit() {
-                eprintln!("tku: sqlite prune commit failed: {e}");
-            }
+            tx.commit()
+        });
+        if let Err(e) = res {
+            eprintln!("tku: sqlite prune failed: {e}");
         }
     }
 
@@ -765,11 +807,32 @@ impl Storage for SqliteStorage {
             }
         };
 
+        let mut files: Vec<(i64, String, String)> = match self
+            .conn
+            .prepare("SELECT file_id, provider, path FROM files")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect()
+            }) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("tku: sqlite file query failed: {e}");
+                return Vec::new();
+            }
+        };
+        let order = super::read_order();
+        files.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| order(&a.2, &b.2)));
+        let rank: HashMap<i64, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, (file_id, ..))| (*file_id, i))
+            .collect();
+
         let mut stmt = match self.conn.prepare(&format!(
             "SELECT {RECORD_COLUMNS}, r.file_id
                FROM records r
                JOIN files f ON r.file_id = f.file_id
-              ORDER BY f.provider, f.path, r.rowid"
+              ORDER BY r.file_id, r.rowid"
         )) {
             Ok(s) => s,
             Err(e) => {
@@ -778,27 +841,29 @@ impl Storage for SqliteStorage {
             }
         };
 
-        stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(15)?, record_from_row(row)?))
-        })
-        .map(|rows| {
-            rows.filter_map(Result::ok)
-                .filter(|(file_id, r)| {
-                    sealed_in.is_empty()
-                        || r.aggregate
-                        || (r.message_id.is_empty() && r.request_id.is_empty())
-                        || sealed_in
-                            .get(&fp_to_sql(crate::dedup::stable_fingerprint(
-                                r.provider,
-                                &r.message_id,
-                                &r.request_id,
-                            )))
-                            .is_none_or(|owner| owner == file_id)
-                })
-                .map(|(_, r)| r)
-                .collect()
-        })
-        .unwrap_or_default()
+        let mut records: Vec<(i64, UsageRecord)> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(15)?, record_from_row(row)?))
+            })
+            .map(|rows| {
+                rows.filter_map(Result::ok)
+                    .filter(|(file_id, r)| {
+                        sealed_in.is_empty()
+                            || r.aggregate
+                            || (r.message_id.is_empty() && r.request_id.is_empty())
+                            || sealed_in
+                                .get(&fp_to_sql(crate::dedup::stable_fingerprint(
+                                    r.provider,
+                                    &r.message_id,
+                                    &r.request_id,
+                                )))
+                                .is_none_or(|owner| owner == file_id)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        records.sort_by_key(|(file_id, _)| rank.get(file_id));
+        records.into_iter().map(|(_, r)| r).collect()
     }
 
     fn rekey_account(
@@ -1486,6 +1551,47 @@ mod tests {
         let records = s.drain_all();
         assert_eq!(records.len(), 1);
         assert!(records[0].aggregate);
+    }
+
+    #[test]
+    fn an_empty_parse_keeps_aggregates_and_seals() {
+        let mut s =
+            SqliteStorage::with_connection(Connection::open_in_memory().unwrap(), 30).unwrap();
+        let m1 = msg("m1", "2020-01-01T01:00:00Z", 5);
+        s.insert("claude", Path::new("/a.jsonl"), 1, 1, vec![m1.clone()]);
+        assert!(s.flush());
+        let before = dump(&s);
+
+        s.insert("claude", Path::new("/a.jsonl"), 2, 7, Vec::new());
+        assert!(s.is_cached("claude", Path::new("/a.jsonl"), 2, 7));
+        assert_eq!(dump(&s), before);
+        assert_eq!(sealed_fps(&s, "/a.jsonl"), [fp(&m1)]);
+        let records = s.drain_all();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].aggregate);
+    }
+
+    #[test]
+    fn a_failed_prune_keeps_records_and_seals() {
+        let mut s =
+            SqliteStorage::with_connection(Connection::open_in_memory().unwrap(), 30).unwrap();
+        let m1 = msg("m1", "2020-01-01T01:00:00Z", 5);
+        s.insert("claude", Path::new("/gone.jsonl"), 1, 1, vec![m1.clone()]);
+        assert!(s.flush());
+        let before = dump(&s);
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE DELETE ON files BEGIN SELECT RAISE(ABORT, 'no'); END",
+            )
+            .unwrap();
+
+        s.prune("claude");
+        assert_eq!(dump(&s), before);
+        assert_eq!(sealed_fps(&s, "/gone.jsonl"), [fp(&m1)]);
+
+        s.conn.execute_batch("DROP TRIGGER refuse").unwrap();
+        s.prune("claude");
+        assert!(dump(&s) != before);
     }
 
     /// A file whose rows name a provider this build does not know.

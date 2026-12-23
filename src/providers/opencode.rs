@@ -1,14 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeZone, Utc};
 
 use super::{
-    compute_provider_roots, discover_and_parse_with, discover_files_with, DiscoveredFile,
-    HomeFallback, Provider as ProviderDriver, XdgBase,
+    compute_provider_roots, discover_and_parse_with, discover_files_with, discovered_file,
+    read_json, DiscoveredFile, HomeFallback, Provider as ProviderDriver, XdgBase,
 };
 use crate::storage::Storage;
 use crate::types::{Provider, UsageRecord};
+
+/// The database OpenCode 1.2+ keeps beside its `storage` directory.
+pub(crate) const DB_FILE: &str = "opencode.db";
 
 pub struct OpenCodeProvider;
 
@@ -35,51 +38,18 @@ impl ProviderDriver for OpenCodeProvider {
         let (session_files, message_files) = discover_session_and_message(&roots);
         let session_projects = build_session_projects(&session_files);
 
-        // Parse SQLite db(s), collect all message IDs for dedup against JSON files
-        let (sqlite_records, sqlite_db_paths) = collect_sqlite_records(&roots, &session_projects);
-        let sqlite_ids: HashSet<String> = sqlite_records
+        let databases = roots
             .iter()
-            .map(|r| r.message_id.clone())
-            .collect();
-
-        // Insert SQLite records into storage (file-level caching via db path)
-        #[cfg(feature = "sqlite")]
-        for db_path in &sqlite_db_paths {
-            if let Some(df) = super::discovered_file(db_path) {
-                if !storage.is_cached(self.name(), db_path, df.mtime, df.size) {
-                    let db_records = sqlite_records.clone();
-                    storage.insert(self.name(), db_path, df.mtime, df.size, db_records);
-                }
-            }
-        }
-
-        let _ = &sqlite_db_paths; // suppress unused warning without sqlite
-
-        #[allow(unused_mut)]
-        let mut files = message_files;
-
-        // Include db paths in the file list so prune doesn't remove them
-        #[cfg(feature = "sqlite")]
-        for db_path in &sqlite_db_paths {
-            if let Some(df) = super::discovered_file(db_path) {
-                files.push(df);
-            }
-        }
+            .filter(|_| cfg!(feature = "sqlite"))
+            .filter_map(|root| discovered_file(&root.parent()?.join(DB_FILE)));
+        let files = message_files.into_iter().chain(databases).collect();
 
         discover_and_parse_with(self.name(), files, storage, progress, prune, |path| {
-            // Skip db files in the parse phase — they're handled above
-            if path.extension().is_some_and(|ext| ext == "db") {
-                return Vec::new();
+            #[cfg(feature = "sqlite")]
+            if path.ends_with(DB_FILE) {
+                return parse_sqlite_db(path, &session_projects);
             }
-            let records = parse_message_file(path, &session_projects);
-            if sqlite_ids.is_empty() {
-                records
-            } else {
-                records
-                    .into_iter()
-                    .filter(|r| !sqlite_ids.contains(&r.message_id))
-                    .collect()
-            }
+            parse_message_file(path, &session_projects)
         });
     }
 }
@@ -132,42 +102,6 @@ fn build_session_projects(session_files: &[DiscoveredFile]) -> HashMap<String, S
     map
 }
 
-/// Always parse SQLite dbs to get records + paths (for dedup and prune).
-#[cfg(feature = "sqlite")]
-fn collect_sqlite_records(
-    roots: &[PathBuf],
-    session_projects: &HashMap<String, String>,
-) -> (Vec<UsageRecord>, Vec<PathBuf>) {
-    let mut all_records = Vec::new();
-    let mut db_paths = Vec::new();
-
-    for root in roots {
-        let db_path = match root.parent() {
-            Some(p) => p.join("opencode.db"),
-            None => continue,
-        };
-        if !db_path.exists() {
-            continue;
-        }
-
-        let records = parse_sqlite_db(&db_path, session_projects);
-        if !records.is_empty() {
-            all_records.extend(records);
-            db_paths.push(db_path);
-        }
-    }
-
-    (all_records, db_paths)
-}
-
-#[cfg(not(feature = "sqlite"))]
-fn collect_sqlite_records(
-    _roots: &[PathBuf],
-    _session_projects: &HashMap<String, String>,
-) -> (Vec<UsageRecord>, Vec<PathBuf>) {
-    (Vec::new(), Vec::new())
-}
-
 fn compute_roots() -> Vec<PathBuf> {
     compute_provider_roots(
         Some("OPENCODE_DATA_DIR"),
@@ -180,8 +114,7 @@ fn compute_roots() -> Vec<PathBuf> {
 }
 
 fn parse_session_file(path: &Path) -> Option<(String, String)> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let parsed: serde_json::Value = read_json(path)??;
 
     let session_id = parsed.get("id")?.as_str()?.to_string();
 
@@ -198,58 +131,56 @@ fn parse_session_file(path: &Path) -> Option<(String, String)> {
     Some((session_id, project))
 }
 
-fn parse_message_file(path: &Path, session_projects: &HashMap<String, String>) -> Vec<UsageRecord> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
+fn parse_message_file(
+    path: &Path,
+    session_projects: &HashMap<String, String>,
+) -> Option<Vec<UsageRecord>> {
+    let parsed: serde_json::Value = read_json(path)??;
+    let field = |name: &str| parsed.get(name).and_then(|v| v.as_str());
 
-    let parsed: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-
-    match extract_record(&parsed, session_projects) {
-        Some(record) => vec![record],
-        None => Vec::new(),
-    }
+    let record = field("id")
+        .filter(|_| field("providerID").is_some())
+        .and_then(|id| {
+            let session_id = field("sessionID").unwrap_or("unknown");
+            extract_record(&parsed, id, session_id, session_projects)
+        });
+    Some(record.into_iter().collect())
 }
 
-/// Parse a single opencode.db SQLite database (OpenCode 1.2+).
+/// Parse an `opencode.db`, skipping rows that do not convert. `None` when it cannot be read.
 #[cfg(feature = "sqlite")]
-fn parse_sqlite_db(db_path: &Path, session_projects: &HashMap<String, String>) -> Vec<UsageRecord> {
-    let conn = match rusqlite::Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
+fn parse_sqlite_db(
+    db_path: &Path,
+    session_projects: &HashMap<String, String>,
+) -> Option<Vec<UsageRecord>> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
 
-    let mut stmt = match conn.prepare(
-        "SELECT id, session_id, data FROM message \
-         WHERE json_extract(data, '$.role') = 'assistant' \
-         AND json_extract(data, '$.tokens') IS NOT NULL",
-    ) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, session_id, data FROM message \
+             WHERE CASE WHEN json_valid(data) \
+             THEN json_extract(data, '$.role') = 'assistant' \
+             AND json_extract(data, '$.tokens') IS NOT NULL END",
+        )
+        .ok()?;
 
-    let rows = match stmt.query_map([], |row| {
-        let id: String = row.get(0)?;
-        let session_id: String = row.get(1)?;
-        let data: String = row.get(2)?;
-        Ok((id, session_id, data))
-    }) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
+    let rows = stmt
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let session_id: String = row.get(1)?;
+            let data: String = row.get(2)?;
+            Ok((id, session_id, data))
+        })
+        .ok()?;
 
     let mut records = Vec::new();
 
     for row in rows {
         let (id, session_id, data) = match row {
             Ok(r) => r,
+            Err(rusqlite::Error::SqliteFailure(..)) => return None,
             Err(_) => continue,
         };
 
@@ -258,83 +189,19 @@ fn parse_sqlite_db(db_path: &Path, session_projects: &HashMap<String, String>) -
             Err(_) => continue,
         };
 
-        if let Some(mut record) = extract_record_from_data(&parsed, &id, &session_id) {
-            record.project = session_projects
-                .get(&session_id)
-                .cloned()
-                .unwrap_or_else(|| "opencode".to_string());
-            records.push(record);
-        }
+        records.extend(extract_record(&parsed, &id, &session_id, session_projects));
     }
 
-    records
-}
-
-/// Extract a UsageRecord from SQLite row data (shared logic with JSON path).
-#[cfg(feature = "sqlite")]
-fn extract_record_from_data(
-    parsed: &serde_json::Value,
-    message_id: &str,
-    session_id: &str,
-) -> Option<UsageRecord> {
-    let model = parsed.get("modelID").and_then(|v| v.as_str())?.to_string();
-
-    let time = parsed.get("time")?;
-    let created_ms = time.get("created").and_then(|v| v.as_i64())?;
-    let timestamp: DateTime<Utc> = Utc.timestamp_millis_opt(created_ms).single()?;
-
-    let tokens = parsed.get("tokens")?;
-    let input = tokens.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
-    let output = tokens.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
-
-    let cache_read = tokens
-        .get("cache")
-        .and_then(|c| c.get("read"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let cache_write = tokens
-        .get("cache")
-        .and_then(|c| c.get("write"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-
-    if input == 0 && output == 0 {
-        return None;
-    }
-
-    Some(UsageRecord {
-        provider: Provider::OpenCode,
-        session_id: session_id.to_string(),
-        timestamp,
-        project: String::new(), // filled in by caller
-        model,
-        message_id: message_id.to_string(),
-        request_id: String::new(),
-        input_tokens: input,
-        output_tokens: output,
-        cache_creation_input_tokens: cache_write,
-        cache_creation_1h_input_tokens: 0,
-        cache_read_input_tokens: cache_read,
-        fast_mode: false,
-        account_uuid: None,
-        aggregate: false,
-    })
+    Some(records)
 }
 
 fn extract_record(
     parsed: &serde_json::Value,
+    message_id: &str,
+    session_id: &str,
     session_projects: &HashMap<String, String>,
 ) -> Option<UsageRecord> {
-    // Required fields
-    let message_id = parsed.get("id")?.as_str()?.to_string();
-    let _provider_id = parsed.get("providerID").and_then(|v| v.as_str())?;
     let model = parsed.get("modelID").and_then(|v| v.as_str())?.to_string();
-
-    let session_id = parsed
-        .get("sessionID")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
 
     // Timestamp from time.created (milliseconds)
     let time = parsed.get("time")?;
@@ -345,6 +212,11 @@ fn extract_record(
     let tokens = parsed.get("tokens")?;
     let input = tokens.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
     let output = tokens.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
+    let reasoning = tokens
+        .get("reasoning")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output = output.saturating_add(reasoning);
 
     let cache_read = tokens
         .get("cache")
@@ -363,17 +235,17 @@ fn extract_record(
     }
 
     let project = session_projects
-        .get(&session_id)
+        .get(session_id)
         .cloned()
         .unwrap_or_else(|| "opencode".to_string());
 
     Some(UsageRecord {
         provider: Provider::OpenCode,
-        session_id,
+        session_id: session_id.to_string(),
         timestamp,
         project,
         model,
-        message_id,
+        message_id: message_id.to_string(),
         request_id: String::new(),
         input_tokens: input,
         output_tokens: output,
@@ -384,4 +256,87 @@ fn extract_record(
         account_uuid: None,
         aggregate: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{default_storage, with_scratch_home};
+
+    const DATA: &str = r#"{"id":"m1","sessionID":"s","role":"assistant","providerID":"p","modelID":"m","time":{"created":1790848800000},"tokens":{"input":1,"output":2}}"#;
+
+    /// OpenCode's storage root, with an empty database beside it.
+    #[cfg(feature = "sqlite")]
+    fn data_dir() -> (PathBuf, rusqlite::Connection) {
+        let root = compute_roots().remove(0);
+        std::fs::create_dir_all(root.join("message/s")).unwrap();
+        let conn = rusqlite::Connection::open(root.with_file_name(DB_FILE)).unwrap();
+        conn.execute_batch("CREATE TABLE message (id TEXT, session_id TEXT, data TEXT)")
+            .unwrap();
+        (root, conn)
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn add(conn: &rusqlite::Connection, id: Option<&str>, data: &str) {
+        conn.execute(
+            "INSERT INTO message VALUES (?1, 's', ?2)",
+            rusqlite::params![id, data],
+        )
+        .unwrap();
+    }
+
+    fn scanned() -> Vec<UsageRecord> {
+        let mut store = default_storage();
+        OpenCodeProvider.discover_and_parse(store.as_mut(), None, false);
+        crate::dedup::dedup(store.drain_all())
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn one_bad_opencode_row_does_not_hide_the_rest() {
+        with_scratch_home("opencode-bad-row", || {
+            let (_root, conn) = data_dir();
+            add(&conn, Some("half"), &DATA[..DATA.len() - 1]);
+            add(&conn, None, DATA);
+            add(&conn, Some("m1"), DATA);
+
+            let records = scanned();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].message_id, "m1");
+        });
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn json_and_database_copies_count_once() {
+        with_scratch_home("opencode-two-copies", || {
+            let (root, conn) = data_dir();
+            add(&conn, Some("m1"), DATA);
+            std::fs::write(root.join("message/s/m1.json"), DATA).unwrap();
+
+            let records = scanned();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].output_tokens, 2);
+        });
+    }
+
+    #[test]
+    fn opencode_reasoning_is_output() {
+        with_scratch_home("opencode-reasoning", || {
+            let data = DATA.replace(r#""output":2"#, r#""output":2,"reasoning":5"#);
+
+            #[cfg(feature = "sqlite")]
+            {
+                let (_root, conn) = data_dir();
+                add(&conn, Some("m2"), &data);
+            }
+            let dir = compute_roots().remove(0).join("message/s");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("m1.json"), data).unwrap();
+
+            let records = scanned();
+            assert_eq!(records.len(), if cfg!(feature = "sqlite") { 2 } else { 1 });
+            assert!(records.iter().all(|r| r.output_tokens == 7));
+        });
+    }
 }

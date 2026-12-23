@@ -4,10 +4,12 @@
 
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 
+use crate::accounts::redact;
+use crate::lock::FileLock;
+use crate::paths;
 use crate::progress::Progress;
-use crate::spawn::{private_spawn_dir, SpawnLock};
 
 pub struct Migration {
     /// Names the upgrade in `tku: upgrading {label}`.
@@ -64,15 +66,15 @@ pub(crate) fn run_all(migrations: &[Migration], wait: Duration, progress: &Progr
     }
 }
 
-fn acquire(wait: Duration, progress: &Progress) -> Result<SpawnLock> {
-    // Dot prefix: account names cannot start with '.', so no `account exec` lock collides.
-    let path = private_spawn_dir()?.join(".migrate.lock");
-    SpawnLock::acquire_wait(&path, wait, |waited| {
+fn acquire(wait: Duration, progress: &Progress) -> Result<FileLock> {
+    let path = paths::migrate_lock_file().context("no data dir")?;
+    FileLock::acquire_wait(&path, wait, |waited| {
         progress.show(format_args!(
             "Waiting for another tku process to finish the upgrade... {}s",
             waited.as_secs()
         ));
-    })?
+    })
+    .with_context(|| format!("lock {}", redact(&path)))?
     .ok_or_else(|| {
         if wait.is_zero() {
             anyhow!("another tku process holds the upgrade lock")
@@ -113,8 +115,8 @@ mod tests {
         },
     };
 
-    fn hold_lock() -> SpawnLock {
-        SpawnLock::acquire(&private_spawn_dir().unwrap().join(".migrate.lock"))
+    fn hold_lock() -> FileLock {
+        FileLock::try_acquire(&paths::migrate_lock_file().unwrap())
             .unwrap()
             .unwrap()
     }

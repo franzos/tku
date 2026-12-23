@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use super::{
-    compute_provider_roots, discover_and_parse_with, discover_files, HomeFallback,
+    compute_provider_roots, discover_and_parse_with, discover_files, read_json, HomeFallback,
     Provider as ProviderDriver, XdgBase,
 };
 use crate::storage::Storage;
@@ -71,17 +71,13 @@ struct GeminiTokens {
     input: Option<u64>,
     output: Option<u64>,
     cached: Option<u64>,
+    thoughts: Option<u64>,
+    tool: Option<u64>,
 }
 
-fn parse_session_file(path: &Path) -> Vec<UsageRecord> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-
-    let session: GeminiSession = match serde_json::from_str(&content) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
+fn parse_session_file(path: &Path) -> Option<Vec<UsageRecord>> {
+    let Some(session) = read_json::<GeminiSession>(path)? else {
+        return Some(Vec::new());
     };
 
     let session_id = session.session_id.unwrap_or_else(|| "unknown".to_string());
@@ -98,7 +94,7 @@ fn parse_session_file(path: &Path) -> Vec<UsageRecord> {
 
     let messages = match session.messages {
         Some(m) => m,
-        None => return Vec::new(),
+        None => return Some(Vec::new()),
     };
 
     let mut records = Vec::new();
@@ -125,8 +121,10 @@ fn parse_session_file(path: &Path) -> Vec<UsageRecord> {
         let input = tokens.input.unwrap_or(0);
         let output = tokens.output.unwrap_or(0);
         let cached = tokens.cached.unwrap_or(0);
+        let thoughts = tokens.thoughts.unwrap_or(0);
+        let tool = tokens.tool.unwrap_or(0);
 
-        if input == 0 && output == 0 {
+        if input == 0 && output == 0 && thoughts == 0 && tool == 0 {
             continue;
         }
 
@@ -148,8 +146,9 @@ fn parse_session_file(path: &Path) -> Vec<UsageRecord> {
             model,
             message_id,
             request_id: String::new(),
-            input_tokens: input,
-            output_tokens: output,
+            // `cached` is part of `input`; `tool` and `thoughts` are counted apart.
+            input_tokens: input.saturating_sub(cached).saturating_add(tool),
+            output_tokens: output.saturating_add(thoughts),
             cache_creation_input_tokens: 0,
             cache_creation_1h_input_tokens: 0,
             cache_read_input_tokens: cached,
@@ -159,5 +158,31 @@ fn parse_session_file(path: &Path) -> Vec<UsageRecord> {
         });
     }
 
-    records
+    Some(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::with_scratch_home;
+
+    #[test]
+    fn gemini_cache_is_charged_once_and_thinking_is_output() {
+        with_scratch_home("gemini-tokens", || {
+            let path = PathBuf::from(std::env::var_os("HOME").unwrap()).join("s.json");
+            std::fs::write(
+                &path,
+                r#"{"sessionId":"s","messages":[
+                    {"id":"a","type":"gemini","model":"m","tokens":{"input":100,"output":10,"cached":80,"thoughts":5,"tool":3,"total":118}},
+                    {"id":"b","type":"gemini","model":"m","tokens":{"input":10,"output":1,"cached":80}}
+                ]}"#,
+            )
+            .unwrap();
+            let records = parse_session_file(&path).unwrap();
+            let tokens =
+                |r: &UsageRecord| (r.input_tokens, r.cache_read_input_tokens, r.output_tokens);
+            assert_eq!(tokens(&records[0]), (23, 80, 15));
+            assert_eq!(tokens(&records[1]), (0, 80, 1));
+        });
+    }
 }

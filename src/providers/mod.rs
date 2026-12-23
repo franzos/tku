@@ -16,12 +16,14 @@ use rayon::prelude::*;
 use walkdir::WalkDir;
 
 use crate::accounts::redact;
+use crate::output::printable;
+use crate::paths::xdg_dir;
 use crate::storage::Storage;
 use crate::types::UsageRecord;
 
-/// Hard ceiling on whole-file size for JSONL sources. Legitimate session
-/// transcripts don't approach this; anything larger is either a junk file
-/// or a resource-exhaustion attempt. 500 MB matches the bitcode cap.
+/// Hard ceiling on whole-file size for every source but OpenCode's database.
+/// Legitimate session transcripts don't approach this; anything larger is
+/// either a junk file or a resource-exhaustion attempt.
 pub(crate) const MAX_FILE_BYTES: u64 = 500 * 1024 * 1024;
 
 /// Per-line cap. JSONL lines that exceed this are skipped (not parsed),
@@ -114,7 +116,7 @@ pub(crate) struct DiscoveredFile {
 }
 
 pub(crate) fn discovered_file(path: &Path) -> Option<DiscoveredFile> {
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
     let mtime = meta
         .modified()
         .ok()?
@@ -166,6 +168,9 @@ where
     files
 }
 
+/// Parse every file `storage` does not have fresh and insert the result.
+///
+/// `parse` returns `None` for a source it could not read, which is not inserted and so retried on the next run.
 pub(crate) fn discover_and_parse_with<F>(
     name: &str,
     files: Vec<DiscoveredFile>,
@@ -174,7 +179,7 @@ pub(crate) fn discover_and_parse_with<F>(
     prune: bool,
     parse: F,
 ) where
-    F: Fn(&Path) -> Vec<UsageRecord> + Sync,
+    F: Fn(&Path) -> Option<Vec<UsageRecord>> + Sync,
 {
     let total = files.len();
 
@@ -211,18 +216,25 @@ pub(crate) fn discover_and_parse_with<F>(
     // Phase 2: parse uncached files in parallel
     let results: Vec<_> = uncached
         .par_iter()
-        .map(|file| (*file, parse(&file.path)))
+        .map(|file| {
+            if file.size > MAX_FILE_BYTES && !file.path.ends_with(opencode::DB_FILE) {
+                eprintln!("skipping oversize file: {}", printable(&redact(&file.path)));
+                return (*file, Some(Vec::new()));
+            }
+            (*file, parse(&file.path))
+        })
         .collect();
 
     // Phase 3: insert results (sequential — needs &mut storage)
     for (i, (file, records)) in results.into_iter().enumerate() {
         emit(cached_count + i + 1, total);
-        storage.insert(name, &file.path, file.mtime, file.size, records);
+        if let Some(records) = records {
+            storage.insert(name, &file.path, file.mtime, file.size, records);
+        }
     }
 
     if prune {
-        let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
-        storage.prune(name, &paths);
+        storage.prune(name);
     }
 }
 
@@ -242,9 +254,16 @@ pub(crate) struct HomeFallback {
     pub subpaths: &'static [&'static str],
 }
 
+/// The directory in a provider's own variable. An empty value counts as unset.
+pub(crate) fn provider_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Compute provider root directories using a common pattern:
 ///
-/// 1. If `env_var` is set, use its value joined with each of `env_subpaths`
+/// 1. If `env_var` is set and not empty, use its value joined with each of `env_subpaths`
 /// 2. Otherwise, for each `HomeFallback`, resolve the XDG base directory
 ///    and join its subpath segments
 ///
@@ -255,14 +274,11 @@ pub(crate) fn compute_provider_roots(
     home_fallbacks: &[HomeFallback],
 ) -> Vec<PathBuf> {
     // If the provider-specific env var is set, use it directly
-    if let Some(var_name) = env_var {
-        if let Ok(val) = std::env::var(var_name) {
-            let base = PathBuf::from(val);
-            if env_subpaths.is_empty() {
-                return vec![base];
-            }
-            return env_subpaths.iter().map(|sub| base.join(sub)).collect();
+    if let Some(base) = env_var.and_then(provider_dir) {
+        if env_subpaths.is_empty() {
+            return vec![base];
         }
+        return env_subpaths.iter().map(|sub| base.join(sub)).collect();
     }
 
     let home = match std::env::var_os("HOME").map(PathBuf::from) {
@@ -274,12 +290,12 @@ pub(crate) fn compute_provider_roots(
         .iter()
         .map(|fb| {
             let base = match fb.base {
-                XdgBase::Config => std::env::var("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| home.join(".config")),
-                XdgBase::Data => std::env::var("XDG_DATA_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| home.join(".local").join("share")),
+                XdgBase::Config => {
+                    xdg_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"))
+                }
+                XdgBase::Data => {
+                    xdg_dir("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local").join("share"))
+                }
                 XdgBase::Home => home.clone(),
             };
             let mut path = base;
@@ -291,68 +307,300 @@ pub(crate) fn compute_provider_roots(
         .collect()
 }
 
-/// Parse a JSONL file, filtering and extracting records with a common pattern:
-///
-/// 1. Skip whole file if it exceeds `MAX_FILE_BYTES` (DoS guard).
-/// 2. Open file with BufReader.
-/// 3. Read lines with a per-line byte cap; skip (don't truncate) oversize lines.
-/// 4. For each line, check if it contains `filter` (fast pre-filter).
-/// 5. If it passes, call `extract` with the raw line.
-/// 6. Collect all Some results.
-///
-/// Returns an empty Vec on file open failure or oversized file.
-pub(crate) fn parse_jsonl_lines<F, T>(path: &Path, filter: &str, extract: F) -> Vec<T>
-where
-    F: Fn(&str) -> Option<T>,
-{
-    // Whole-file guard: a file too big to be a legitimate session transcript
-    // is almost certainly junk or hostile. Skip before opening.
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > MAX_FILE_BYTES {
-            eprintln!("skipping oversize file: {}", redact(path));
-            return Vec::new();
-        }
+/// The value in a JSON file: `None` when it is unreadable or not valid JSON,
+/// `Some(None)` when it is valid JSON of another shape than `T`.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<Option<T>> {
+    match serde_json::from_slice(&std::fs::read(path).ok()?) {
+        Ok(value) => Some(Some(value)),
+        Err(e) if e.is_data() => Some(None),
+        Err(_) => None,
     }
+}
 
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut reader = BufReader::new(file);
+/// Call `extract` with every line of a file, in order, and collect what it returns.
+///
+/// Lines over `MAX_LINE_BYTES` and lines that are not UTF-8 are skipped.
+/// `None` on any I/O error, so a partial read never passes for the whole file.
+pub(crate) fn parse_jsonl_lines<F, T>(path: &Path, mut extract: F) -> Option<Vec<T>>
+where
+    F: FnMut(&str) -> Option<T>,
+{
+    let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
     let mut results = Vec::new();
-    let mut line = String::new();
+    let mut line = Vec::new();
 
     loop {
         line.clear();
-        // Cap the bytes we'll absorb for a single line. `Take` limits the
-        // inner reader so a single line with no newline can't blow out
-        // memory.
-        let mut limited = reader.by_ref().take(MAX_LINE_BYTES as u64 + 1);
-        match limited.read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(n) if n > MAX_LINE_BYTES => {
-                // Line exceeded the cap. Drain the rest of the physical line
-                // so we resume parsing at the next '\n' boundary instead of
-                // mid-record on subsequent iterations.
-                let mut sink = Vec::new();
-                let mut drain = reader.by_ref().take(MAX_FILE_BYTES);
-                // Read until newline or EOF; ignore errors (best-effort).
-                let _ = drain.read_until(b'\n', &mut sink);
-                continue;
-            }
-            Ok(_) => {}
-            Err(_) => continue,
+        let n = reader
+            .by_ref()
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if n == 0 {
+            return Some(results);
         }
-
-        if !line.contains(filter) {
+        if n > MAX_LINE_BYTES {
+            if !line.ends_with(b"\n") {
+                reader.skip_until(b'\n').ok()?;
+            }
             continue;
         }
+        if let Ok(line) = std::str::from_utf8(&line) {
+            results.extend(extract(line));
+        }
+    }
+}
 
-        if let Some(item) = extract(&line) {
-            results.push(item);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{default_storage, with_scratch_home};
+
+    fn home() -> PathBuf {
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+    }
+
+    fn write(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn scan(provider: &dyn Provider) {
+        let mut store = default_storage();
+        provider.discover_and_parse(store.as_mut(), None, false);
+        store.force_write();
+        assert!(store.flush());
+    }
+
+    fn stored() -> usize {
+        default_storage().drain_all().len()
+    }
+
+    fn is_fresh(provider: &dyn Provider, path: &Path) -> bool {
+        let df = discovered_file(path).unwrap();
+        default_storage().is_cached(provider.name(), path, df.mtime, df.size)
+    }
+
+    fn claude_line(id: &str) -> String {
+        let ts = chrono::Utc::now().to_rfc3339();
+        format!(
+            r#"{{"type":"assistant","timestamp":"{ts}","requestId":"r-{id}","message":{{"id":"{id}","model":"m","usage":{{"input_tokens":1,"output_tokens":2}}}}}}"#
+        ) + "\n"
+    }
+
+    #[test]
+    fn empty_xdg_values_fall_back_to_home() {
+        with_scratch_home("empty-xdg", || {
+            let roots = || -> Vec<PathBuf> {
+                [&claude::ClaudeProvider as &dyn Provider, &amp::AmpProvider]
+                    .iter()
+                    .flat_map(|p| p.root_dirs())
+                    .collect()
+            };
+            let set = |value: &Path| {
+                for var in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"] {
+                    std::env::set_var(var, value);
+                }
+            };
+            let expected = [
+                home().join(".claude/projects"),
+                home().join(".config/claude/projects"),
+                home().join(".local/share/amp/threads"),
+            ];
+            for value in ["", "relative"] {
+                set(Path::new(value));
+                assert_eq!(roots(), expected, "{value:?}");
+                assert_eq!(
+                    crate::paths::spawn_dir("claude"),
+                    Some(home().join("data/spawn/claude")),
+                    "{value:?}"
+                );
+            }
+
+            let xdg = home().join("xdg");
+            set(&xdg);
+            assert_eq!(
+                roots(),
+                [
+                    home().join(".claude/projects"),
+                    xdg.join("claude/projects"),
+                    xdg.join("amp/threads"),
+                ]
+            );
+            assert_eq!(
+                crate::paths::spawn_dir("claude"),
+                Some(xdg.join("tku/spawn/claude"))
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_source_keeps_its_records_and_is_retried() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_scratch_home("source-unreadable", || {
+            let source = home().join(".claude/projects/-p/s.jsonl");
+            let mode = |m| {
+                std::fs::set_permissions(&source, std::fs::Permissions::from_mode(m)).unwrap();
+            };
+            write(&source, &claude_line("m1"));
+            scan(&claude::ClaudeProvider);
+            assert_eq!(stored(), 1);
+
+            write(&source, &(claude_line("m1") + &claude_line("m2")));
+            mode(0o000);
+            scan(&claude::ClaudeProvider);
+            assert_eq!(stored(), 1);
+            assert!(!is_fresh(&claude::ClaudeProvider, &source));
+
+            mode(0o600);
+            scan(&claude::ClaudeProvider);
+            assert_eq!(stored(), 2);
+            assert!(is_fresh(&claude::ClaudeProvider, &source));
+        });
+    }
+
+    #[test]
+    fn a_half_written_json_source_keeps_its_records() {
+        let sources: [(&dyn Provider, &str, &str); 4] = [
+            (
+                &amp::AmpProvider,
+                ".local/share/amp/threads/t.json",
+                r#"{"id":"t","usageLedger":{"events":[{"id":"e","timestamp":"2026-10-01T10:00:00Z","tokens":{"input":1,"output":2}}]}}"#,
+            ),
+            (
+                &droid::DroidProvider,
+                ".factory/sessions/s.settings.json",
+                r#"{"model":"m","tokenUsage":{"inputTokens":1,"outputTokens":2}}"#,
+            ),
+            (
+                &gemini::GeminiProvider,
+                ".gemini/tmp/p/s.json",
+                r#"{"sessionId":"s","messages":[{"id":"m","type":"gemini","model":"m","tokens":{"input":1,"output":2}}]}"#,
+            ),
+            (
+                &opencode::OpenCodeProvider,
+                ".local/share/opencode/storage/message/s/m.json",
+                r#"{"id":"m","providerID":"p","modelID":"m","time":{"created":1790848800000},"tokens":{"input":1,"output":2}}"#,
+            ),
+        ];
+        for (provider, path, body) in sources {
+            with_scratch_home("source-half-written", || {
+                let source = home().join(path);
+                write(&source, body);
+                scan(provider);
+                assert_eq!(stored(), 1, "{path}");
+
+                write(&source, &body[..body.len() - 1]);
+                scan(provider);
+                assert_eq!(stored(), 1, "{path}");
+                assert!(!is_fresh(provider, &source), "{path}");
+
+                write(&source, "[]");
+                scan(provider);
+                assert_eq!(stored(), 1, "{path}");
+                assert!(is_fresh(provider, &source), "{path}");
+            });
         }
     }
 
-    results
+    #[test]
+    fn prune_keeps_records_whose_source_exists_outside_the_scanned_roots() {
+        with_scratch_home("prune-outside-roots", || {
+            let prune = || {
+                let mut store = default_storage();
+                codex::CodexProvider.discover_and_parse(store.as_mut(), None, true);
+                store.force_write();
+                assert!(store.flush());
+            };
+            let source = home().join(".codex/sessions/s.jsonl");
+            write(&source, "");
+            let mut store = default_storage();
+            let mut r = crate::storage::test_record("2026-10-01T10:00:00Z");
+            r.provider = crate::types::Provider::Codex;
+            for path in [source.as_path(), Path::new("relative.jsonl")] {
+                r.message_id = path.display().to_string();
+                store.insert("codex", path, 1, 1, vec![r.clone()]);
+            }
+            assert!(store.flush());
+
+            std::env::set_var("CODEX_HOME", home().join("elsewhere"));
+            prune();
+            assert_eq!(stored(), 2);
+
+            std::fs::remove_file(&source).unwrap();
+            prune();
+            assert_eq!(stored(), 1);
+        });
+    }
+
+    #[test]
+    fn a_lone_surrogate_in_an_unused_field_does_not_hide_a_session() {
+        with_scratch_home("source-surrogate", || {
+            let source = home().join(".gemini/tmp/p/s.json");
+            write(
+                &source,
+                r#"{"sessionId":"s","messages":[{"id":"m","type":"gemini","model":"m","content":"\ud83d","tokens":{"input":1,"output":2}}]}"#,
+            );
+            scan(&gemini::GeminiProvider);
+            assert_eq!(stored(), 1);
+        });
+    }
+
+    #[test]
+    fn a_truncated_source_keeps_its_records_and_becomes_fresh() {
+        with_scratch_home("source-truncated", || {
+            let source = home().join(".claude/projects/-p/s.jsonl");
+            write(&source, &claude_line("m1"));
+            scan(&claude::ClaudeProvider);
+
+            write(&source, "");
+            scan(&claude::ClaudeProvider);
+            assert_eq!(stored(), 1);
+            assert!(is_fresh(&claude::ClaudeProvider, &source));
+        });
+    }
+
+    #[test]
+    fn only_the_opencode_database_may_exceed_the_size_cap() {
+        with_scratch_home("source-oversize", || {
+            let files = ["/x/s.jsonl", "/x/opencode.db"].map(|path| DiscoveredFile {
+                path: path.into(),
+                mtime: 0,
+                size: MAX_FILE_BYTES + 1,
+            });
+            let parsed = std::sync::Mutex::new(Vec::new());
+            let mut store = default_storage();
+            discover_and_parse_with("opencode", files.into(), store.as_mut(), None, false, |p| {
+                parsed.lock().unwrap().push(p.to_path_buf());
+                Some(Vec::new())
+            });
+            assert_eq!(parsed.into_inner().unwrap(), [Path::new("/x/opencode.db")]);
+            assert!(store.is_cached("opencode", Path::new("/x/s.jsonl"), 0, MAX_FILE_BYTES + 1));
+        });
+    }
+
+    /// Opening a directory succeeds on unix and every read of it fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_persistent_read_error_ends_the_parse() {
+        with_scratch_home("source-read-error", || {
+            assert!(parse_jsonl_lines(&home(), |_| Some(())).is_none());
+        });
+    }
+
+    #[test]
+    fn a_directory_named_like_a_transcript_is_not_a_source() {
+        with_scratch_home("source-directory", || {
+            let root = home().join("root");
+            std::fs::create_dir_all(root.join("dir.jsonl")).unwrap();
+            write(&root.join("dir.jsonl/s.jsonl"), "");
+            let found: Vec<PathBuf> = discover_files(std::slice::from_ref(&root), "jsonl")
+                .into_iter()
+                .map(|f| f.path)
+                .collect();
+            assert_eq!(found, [root.join("dir.jsonl/s.jsonl")]);
+        });
+    }
 }

@@ -7,6 +7,20 @@ use crate::burn;
 use crate::exchange::ExchangeRate;
 use crate::types::AggregatedBucket;
 
+/// `text` for a single terminal line: control characters and bidirectional
+/// overrides are shown as escapes such as `\u{1b}` and `\n`.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn format_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
@@ -34,15 +48,15 @@ fn column_header(col: &str) -> &str {
 
 fn bucket_cell(col: &str, key: &str, bucket: &AggregatedBucket, exchange: &ExchangeRate) -> Cell {
     match col {
-        "period" => Cell::new(key),
+        "period" => Cell::new(printable(key)),
         "input" => Cell::new(format_tokens(bucket.input_tokens)),
         "output" => Cell::new(format_tokens(bucket.output_tokens)),
         "cache_write" => Cell::new(format_tokens(bucket.cache_creation_input_tokens)),
         "cache_read" => Cell::new(format_tokens(bucket.cache_read_input_tokens)),
         "cost" => Cell::new(exchange.format_cost(bucket.cost)),
-        "models" => Cell::new(bucket.models.join(", ")),
+        "models" => Cell::new(printable(&bucket.models.join(", "))),
         "tools" => Cell::new(bucket.tools.join(", ")),
-        "projects" => Cell::new(bucket.projects.join(", ")),
+        "projects" => Cell::new(printable(&bucket.projects.join(", "))),
         _ => Cell::new(""),
     }
 }
@@ -53,7 +67,7 @@ fn detail_cell(
     exchange: &ExchangeRate,
 ) -> Cell {
     match col {
-        "period" => Cell::new(format!("  {}", detail.model)),
+        "period" => Cell::new(format!("  {}", printable(&detail.model))),
         "input" => Cell::new(format_tokens(detail.input_tokens)),
         "output" => Cell::new(format_tokens(detail.output_tokens)),
         "cache_write" => Cell::new(format_tokens(detail.cache_creation_input_tokens)),
@@ -70,7 +84,7 @@ pub fn print_table(
     exchange: &ExchangeRate,
 ) {
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_content_arrangement(ContentArrangement::Dynamic);
 
     table.set_header(columns.iter().map(|c| Cell::new(column_header(c))));
@@ -128,7 +142,7 @@ fn tokens_rate_cell(rate: Option<f64>) -> Cell {
 
 fn burn_row_cells(row: &burn::ModelBurnRow, model: &str, exchange: &ExchangeRate) -> Vec<Cell> {
     vec![
-        Cell::new(model),
+        Cell::new(printable(model)),
         Cell::new(format_tokens(row.tokens)),
         Cell::new(exchange.format_cost(row.cost)),
         Cell::new(format_duration(row.active_secs)),
@@ -140,7 +154,7 @@ fn burn_row_cells(row: &burn::ModelBurnRow, model: &str, exchange: &ExchangeRate
 
 pub fn print_burn_table(report: &burn::BurnReport, exchange: &ExchangeRate) {
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_content_arrangement(ContentArrangement::Dynamic);
 
     table.set_header(
@@ -226,17 +240,9 @@ pub fn print_bar(
     period_label: &str,
     exchange: &ExchangeRate,
 ) {
-    let Some(bucket) = bucket else {
-        let zero = exchange.format_cost(Some(0.0));
-        let output = serde_json::json!({
-            "text": zero,
-            "tooltip": "No usage",
-            "class": "normal",
-            "currency": exchange.code,
-        });
-        println!("{}", serde_json::to_string(&output).unwrap_or_default());
-        return;
-    };
+    let empty = AggregatedBucket::default();
+    let has_usage = bucket.is_some();
+    let bucket = bucket.unwrap_or(&empty);
 
     let cost = bucket.cost.unwrap_or(0.0);
     let converted_cost = exchange.convert(cost);
@@ -249,7 +255,11 @@ pub fn print_bar(
         .replace("{models}", &bucket.models.join(", "))
         .replace("{projects}", &bucket.projects.join(", "));
 
-    let mut tooltip = format!("{}: {}", period_label, cost_str);
+    let mut tooltip = if has_usage {
+        format!("{}: {}", period_label, cost_str)
+    } else {
+        "No usage".to_string()
+    };
     for detail in &bucket.details {
         let detail_cost = exchange.format_cost(detail.cost);
         tooltip.push_str(&format!(
@@ -315,6 +325,16 @@ pub fn print_json(buckets: &BTreeMap<String, AggregatedBucket>, exchange: &Excha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printable_escapes_only_what_a_terminal_acts_on() {
+        assert_eq!(
+            printable("a\x1b[2J\x07\x7f\u{9b}\u{202e}\u{2066}\n\r\tb"),
+            r"a\u{1b}[2J\u{7}\u{7f}\u{9b}\u{202e}\u{2066}\n\r\tb"
+        );
+        let ordinary = "naïve \"路\" ภาษา ├─ \\n 👩\u{200d}💻";
+        assert_eq!(printable(ordinary), ordinary);
+    }
 
     #[test]
     fn bar_class_as_str_is_stable() {

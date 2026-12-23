@@ -11,9 +11,11 @@
 //! one login invalidate each other.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -21,12 +23,24 @@ use anyhow::{anyhow, bail, Context, Result};
 use directories::BaseDirs;
 use notify::{EventKind, RecursiveMode, Watcher};
 
-use crate::accounts::{self, redact, Account, OauthIds};
-use crate::atomic_write::atomic_write;
+use crate::accounts::{self, redact, Account, OauthIds, Registry, UNKNOWN_OWNER};
+use crate::atomic_write::{atomic_write, sync_dir};
 use crate::creds::{self, CREDS_FILE};
+use crate::lock::FileLock;
+use crate::paths::create_private_dir;
 
 const TOOL: &str = "claude";
 const POLL_EVERY: Duration = Duration::from_secs(10);
+/// How long an exit or a signal can go unnoticed.
+const TICK: Duration = Duration::from_millis(100);
+/// Claude Code prefers these over the login in its config dir.
+const AUTH_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+const EXIT_CANNOT_RUN: i32 = 126;
+const EXIT_NOT_FOUND: i32 = 127;
 /// Shared, non-stateful config that every isolated instance can borrow from
 /// `~/.claude/` by symlink (or copy under `--copy`).
 const SHARED_ENTRIES: &[&str] = &[
@@ -52,10 +66,21 @@ pub fn run(
         bail!("no command given. usage: tku account exec <name> [--ephemeral] [--clean] [--copy] -- <command> [args...]");
     }
 
-    let registry = accounts::load_registry(TOOL);
-    let account = registry.find_by_name(name).cloned().ok_or_else(|| {
-        anyhow!("Account '{name}' not found. Run `tku account list` to see available accounts.")
-    })?;
+    accounts::registered(&accounts::try_load_registry(TOOL)?, name)?;
+
+    // Per-account advisory lock, held for the lifetime of this process.
+    let _lock = match lock_exec(name)? {
+        Some(l) => l,
+        None => bail!(
+            "Account '{name}' is already live in another `tku account exec` session.\n\
+             Its single-use refresh token can't be shared without bricking both, so one \
+             session per account can run at a time."
+        ),
+    };
+    // Again under the lock: `account use`, `rename` and `remove` hold it while they change this.
+    let registry = accounts::try_load_registry(TOOL)?;
+    let account = accounts::registered(&registry, name)?;
+    recover_logins(&registry, &account)?;
 
     let stash_creds = accounts::stashed_creds_path(TOOL, name)
         .context("cannot determine stashed credentials path")?;
@@ -67,50 +92,47 @@ pub fn run(
         );
     }
 
-    // Guard (a): refuse if this account is the live ~/.claude login, judged by
-    // ~/.claude.json's oauthAccount, else the switch log.
+    // Refuse if this account is the live ~/.claude login, judged by
+    // ~/.claude.json's oauthAccount and the switch log. Both can be out of
+    // date, so a live token equal to the stashed one counts as well.
+    let live_login = creds::live()?;
+    let live_token = live_login
+        .read()
+        .with_context(|| {
+            format!(
+                "cannot tell whether '{name}' is the live login ({})",
+                live_login.describe()
+            )
+        })?
+        .and_then(|b| accounts::access_token(&b));
+    let stash_token = accounts::stashed_access_token(name);
     if is_already_live(
         &account,
         accounts::current_claude_oauth_ids().as_ref(),
         registry.latest_switch().map(|s| s.id.as_str()),
-    ) {
+    ) || (live_token.is_some() && live_token == stash_token)
+    {
         bail!(
             "Account '{name}' is already live as the active ~/.claude login.\n\
              Running it here too would share one single-use refresh token between two sessions \
              and brick both.\n\
-             To run a second session of this account, add a separate login with fresh \
-             credentials via `tku account add`."
+             If another saved login is live, record that first: `tku account add <its name>`, \
+             then `tku account use <its name>`."
         );
     }
 
     let parent = private_spawn_dir()?;
-
-    // Guard (b): per-account advisory lock. Held for the lifetime of this
-    // process; auto-clears if a previous holder died without releasing it.
-    let lock_path = lock_path(&parent, name);
-    let _lock = match SpawnLock::acquire(&lock_path)? {
-        Some(l) => l,
-        None => bail!(
-            "Account '{name}' is already live in another `tku account exec` session.\n\
-             Its single-use refresh token can't be shared without bricking both.\n\
-             To run a second session of this account, add a separate login with fresh \
-             credentials via `tku account add`."
-        ),
-    };
 
     let config = crate::config::load_config();
     let ephemeral = ephemeral || config.spawn.as_ref().and_then(|s| s.ephemeral) == Some(true);
 
     let (dir, _tmp) = if ephemeral {
         let d = make_ephemeral_dir(&parent, name)?;
-        let guard = EphemeralGuard {
-            path: d.clone(),
-            active: true,
-        };
+        let guard = EphemeralGuard(d.clone());
         (d, Some(guard))
     } else {
         let d = parent.join(name);
-        create_dir_secure(&d).with_context(|| format!("create {}", redact(&d)))?;
+        create_private_dir(&d).with_context(|| format!("create {}", redact(&d)))?;
         (d, None)
     };
     let live = creds::isolated(&dir);
@@ -135,7 +157,20 @@ pub fn run(
              account. Run `tku account use {name}` once (or re-add it) to backfill it."
         );
     }
-    seed.apply()?;
+    let mut synced = seed.apply()?;
+
+    let set: Vec<&str> = AUTH_VARS
+        .iter()
+        .copied()
+        .filter(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+        .collect();
+    if !set.is_empty() {
+        eprintln!(
+            "tku: warning: Claude Code uses {} from the environment instead of the login of \
+             '{name}'",
+            set.join(", ")
+        );
+    }
 
     let email = account
         .oauth_account
@@ -154,22 +189,101 @@ pub fn run(
     }
 
     let expected = (account.id.as_str(), account.org_uuid.as_str());
-    let code = launch_and_sync(&dir, &live, &stash_creds, name, expected, &command)?;
-    Ok(code)
+    launch_and_sync(
+        &dir,
+        &live,
+        &stash_creds,
+        name,
+        expected,
+        &mut synced,
+        &command,
+    )
 }
 
-/// True when `account` is the currently-live `~/.claude` login. The
-/// `oauthAccount` block decides when it carries the field the account is keyed
-/// by (both UUIDs, or the org UUID while provisional); otherwise the switch log.
+/// True when either witness names `account` as the live `~/.claude` login: the
+/// `oauthAccount` block or the switch log. Each can be out of date, and a wrong
+/// "not live" costs the login.
 fn is_already_live(account: &Account, oauth: Option<&OauthIds>, switch_id: Option<&str>) -> bool {
-    let verdict = oauth.and_then(|ids| {
+    let block_id = oauth.and_then(|ids| {
         if account.is_provisional() {
-            ids.org_uuid.as_deref().map(|org| org == account.org_uuid)
+            ids.org_uuid.clone()
         } else {
-            ids.id().map(|id| id == account.id)
+            ids.id()
         }
     });
-    verdict.unwrap_or(switch_id == Some(account.id.as_str()))
+    block_id.as_deref() == Some(account.id.as_str()) || switch_id == Some(account.id.as_str())
+}
+
+// --- Leftover logins ---
+
+/// Save the logins killed sessions left in the exec dirs of `account`. The caller holds the exec lock.
+pub(crate) fn recover_logins(registry: &Registry, account: &Account) -> Result<()> {
+    let name = account.name.as_str();
+    let stash = accounts::stashed_creds_path(TOOL, name)
+        .context("cannot determine stashed credentials path")?;
+    let expected = (account.id.as_str(), account.org_uuid.as_str());
+
+    let mut leftover = Vec::new();
+    for dir in exec_dirs(name)? {
+        ensure_private_dir(&dir)?;
+        let Some(bytes) = creds::isolated(&dir).read()? else {
+            continue;
+        };
+        if let Some(login) = parse_login(&bytes) {
+            leftover.push((login, bytes, dir));
+        }
+    }
+    leftover.sort_by(|(a, ..), (b, ..)| b.expires_at.total_cmp(&a.expires_at));
+
+    for (login, bytes, dir) in leftover {
+        let live = creds::isolated(&dir);
+        let claude_json = dir.join(".claude.json");
+        let failed = || {
+            format!(
+                "cannot save the login an earlier session left in {}",
+                live.describe()
+            )
+        };
+        let other = names_another_account(&claude_json, expected);
+        let stashed = fs::read(&stash).ok().and_then(|b| parse_login(&b));
+        if !other && stashed.is_none_or(|s| s.expires_at < login.expires_at) {
+            match try_sync_back(&live, &claude_json, &stash, name, expected, &mut None)
+                .with_context(failed)?
+            {
+                Sync::Written(kept) => {
+                    eprintln!(
+                        "tku: saved the newer login an earlier session of '{name}' left in {}",
+                        live.describe()
+                    );
+                    if let Some(kept) = kept {
+                        eprintln!("tku: the login it replaced is at {}", redact(&kept));
+                    }
+                }
+                Sync::Unchanged => {}
+                Sync::LoggedOut | Sync::AccountMismatch => {
+                    bail!(
+                        "{} changed while it was saved, run it again",
+                        live.describe()
+                    )
+                }
+            }
+        } else if !accounts::is_saved(registry, &login)? {
+            let owner = if other { UNKNOWN_OWNER } else { name };
+            let kept = accounts::keep_login(owner, &bytes).with_context(failed)?;
+            eprintln!(
+                "tku: a login an earlier session of '{name}' left behind is saved at {}",
+                redact(&kept)
+            );
+        }
+        delete_login(&dir)?;
+    }
+    Ok(())
+}
+
+/// Delete the login in the exec dir `dir` and the identity that belongs to it.
+pub(crate) fn delete_login(dir: &Path) -> Result<()> {
+    creds::isolated(dir).delete()?;
+    replace_path(&dir.join(".claude.json"))
 }
 
 // --- Seeding ---
@@ -189,7 +303,8 @@ struct Seed<'a> {
 }
 
 impl Seed<'_> {
-    fn apply(&self) -> Result<()> {
+    /// Returns the access token of the seeded login.
+    fn apply(&self) -> Result<Option<String>> {
         // Credentials: always re-seed from the stash (the single source of
         // truth, kept current by the sync-back below).
         let creds = fs::read(self.stash_creds)
@@ -197,6 +312,7 @@ impl Seed<'_> {
         // Without the delete, `write` would merge into a reused dir's previous blob.
         self.live.delete()?;
         self.live.write(&creds)?;
+        let token = accounts::access_token(&creds);
 
         // .claude.json: start from the user's global copy (projects, onboarding
         // flags) then patch oauthAccount to this account's identity. Clear any
@@ -212,8 +328,8 @@ impl Seed<'_> {
                 )
             })?;
         }
-        if let Some(blob) = self.oauth_account {
-            accounts::apply_oauth_account_to_config(&claude_json_dst, blob)?;
+        if self.oauth_account.is_some() || claude_json_dst.exists() {
+            accounts::apply_oauth_account_to_config(&claude_json_dst, self.oauth_account)?;
         }
 
         for f in ["settings.json", "settings.local.json"] {
@@ -233,7 +349,7 @@ impl Seed<'_> {
         }
 
         if self.clean {
-            return Ok(());
+            return Ok(token);
         }
 
         for entry in SHARED_ENTRIES {
@@ -251,7 +367,7 @@ impl Seed<'_> {
             }
         }
 
-        Ok(())
+        Ok(token)
     }
 }
 
@@ -263,7 +379,7 @@ impl Seed<'_> {
 /// idempotent. `replace_path` is deliberately not used on `projects`: its
 /// remove-the-directory branch would delete the transcripts being rescued.
 fn install_transcripts_link(dir: &Path, target: &Path) -> Result<()> {
-    create_dir_secure(target).with_context(|| format!("create {}", redact(target)))?;
+    create_private_dir(target).with_context(|| format!("create {}", redact(target)))?;
     ensure_private_dir(target)?;
 
     let link = dir.join("projects");
@@ -297,7 +413,7 @@ fn migrate_transcripts(src: &Path, target: &Path) -> Result<()> {
 }
 
 fn move_dir_contents(src: &Path, dst: &Path) -> Result<()> {
-    create_dir_secure(dst).with_context(|| format!("create {}", redact(dst)))?;
+    create_private_dir(dst).with_context(|| format!("create {}", redact(dst)))?;
     for entry in fs::read_dir(src).with_context(|| format!("read {}", redact(src)))? {
         let entry = entry?;
         let from = entry.path();
@@ -376,6 +492,7 @@ fn launch_and_sync(
     stash_creds: &Path,
     name: &str,
     expected: (&str, &str),
+    synced: &mut Option<String>,
     command: &[String],
 ) -> Result<i32> {
     let (tx, rx) = mpsc::channel::<()>();
@@ -392,36 +509,33 @@ fn launch_and_sync(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    reset_child_signals(&mut cmd);
 
-    // Ignore terminal signals in the parent so a Ctrl-C reaches only the
-    // interactive child; we stay alive to reap it and run the mandatory
-    // credentials sync-back before exiting. A SIGKILL can't be caught, so it
-    // skips the final sync and a just-rotated token then lives only in `live`.
-    ignore_parent_signals();
+    // Until the final sync a rotated token may exist only in `live`.
+    outlive_signals(&mut cmd);
 
     let claude_json = dir.join(".claude.json");
-    let mut child = spawn_child(&mut cmd, live, &command[0])?;
+    let mut child = match spawn_child(&mut cmd, live, &command[0]) {
+        Ok(child) => child,
+        Err(code) => return Ok(code),
+    };
 
     let mut last_poll = Instant::now();
     let status = loop {
-        if let Some(st) = child.try_wait().context("wait for command")? {
-            break st;
+        // Reaps the child, so it comes before the signal: a reaped pid can be reused.
+        if let Some(exit) = child.try_wait().transpose() {
+            break exit;
         }
+        forward_signals(&child);
         if watcher.is_some() {
-            match rx.recv_timeout(Duration::from_millis(400)) {
-                Ok(()) => {
-                    sync_back(live, &claude_json, stash_creds, name, expected);
-                }
+            match rx.recv_timeout(TICK) {
+                Ok(()) => sync_back(live, &claude_json, stash_creds, name, expected, synced),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(TICK),
             }
         } else {
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(TICK);
             if last_poll.elapsed() >= POLL_EVERY {
-                sync_back(live, &claude_json, stash_creds, name, expected);
+                sync_back(live, &claude_json, stash_creds, name, expected, synced);
                 last_poll = Instant::now();
             }
         }
@@ -431,10 +545,19 @@ fn launch_and_sync(
     // Final sync: covers a token rotation that landed between the last watcher
     // event and the child exiting. Not optional: skipping it can leave the
     // stash holding an invalidated refresh token and brick the next spawn.
-    let ok = sync_back(live, &claude_json, stash_creds, name, expected);
-    finish(live, ok);
+    sync_back(live, &claude_json, stash_creds, name, expected, synced);
+    finish(live, login_is_saved(live));
 
-    Ok(status.code().unwrap_or(1))
+    Ok(exit_code(status.context("wait for command")?))
+}
+
+/// As the shell reports it: 128+n for a command ended by signal n.
+fn exit_code(status: ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(1)
 }
 
 fn watch_creds(dir: &Path, tx: mpsc::Sender<()>) -> Result<notify::RecommendedWatcher> {
@@ -464,77 +587,111 @@ fn watch_creds(dir: &Path, tx: mpsc::Sender<()>) -> Result<notify::RecommendedWa
     Ok(watcher)
 }
 
-fn spawn_child(cmd: &mut Command, live: &creds::Store, program: &str) -> Result<Child> {
-    match cmd.spawn() {
-        Ok(child) => Ok(child),
-        Err(e) => {
-            // Nothing ran, so the seeded login holds no rotated token; an ephemeral
-            // dir is about to vanish and with it the only way to name the item.
-            finish(live, true);
-            Err(e).with_context(|| format!("run '{program}'"))
+/// The error is the exit code for a command that did not start, as `env` has it.
+fn spawn_child(
+    cmd: &mut Command,
+    live: &creds::Store,
+    program: &str,
+) -> std::result::Result<Child, i32> {
+    cmd.spawn().map_err(|e| {
+        // Nothing ran, so the seeded login holds no rotated token; an ephemeral
+        // dir is about to vanish and with it the only way to name the item.
+        finish(live, true);
+        let _ = writeln!(io::stderr(), "tku: cannot run '{program}': {e}");
+        if e.kind() == io::ErrorKind::NotFound {
+            EXIT_NOT_FOUND
+        } else {
+            EXIT_CANNOT_RUN
         }
-    }
+    })
 }
 
-/// Remove a Keychain-backed isolated login once its token is safely in the stash.
-fn finish(live: &creds::Store, ok: bool) {
+/// False when deleting `live` could lose a login.
+fn login_is_saved(live: &creds::Store) -> bool {
+    let saved = || -> Result<bool> {
+        let Some(login) = live.read()?.as_deref().and_then(parse_login) else {
+            return Ok(true);
+        };
+        accounts::is_saved(&accounts::try_load_registry(TOOL)?, &login)
+    };
+    saved().unwrap_or(false)
+}
+
+/// Remove a Keychain-backed isolated login once it is `saved` elsewhere.
+fn finish(live: &creds::Store, saved: bool) {
     if live.file_path().is_some() {
         return;
     }
-    if !ok {
-        eprintln!(
-            "tku: warning: left {} in place because the final credentials sync failed; \
-             the refreshed token may exist only there",
+    if !saved {
+        let _ = writeln!(
+            io::stderr(),
+            "tku: warning: left {} in place because its login is not saved anywhere else",
             live.describe()
         );
         return;
     }
     if let Err(e) = live.delete() {
-        eprintln!("tku: warning: could not remove {}: {e}", live.describe());
+        let _ = writeln!(
+            io::stderr(),
+            "tku: warning: could not remove {}: {e}",
+            live.describe()
+        );
     }
 }
 
 enum Sync {
-    Written,
+    /// With the copy of a login that was in the stash and not the session's.
+    Written(Option<PathBuf>),
     Unchanged,
     LoggedOut,
     AccountMismatch,
 }
 
-/// False only when the sync errored.
+/// Must not panic: stderr may be closed by the time this runs.
 fn sync_back(
     live: &creds::Store,
     claude_json: &Path,
     stash: &Path,
     name: &str,
     expected: (&str, &str),
-) -> bool {
-    match try_sync_back(live, claude_json, stash, expected) {
-        Ok(Sync::Written) => {
-            eprintln!("tku: synced refreshed credentials for '{name}' back to the stash");
-        }
-        Ok(Sync::Unchanged) => {}
-        Ok(Sync::LoggedOut) => {
-            eprintln!(
-                "tku: warning: in-session credentials look logged-out; not syncing to the stash"
-            );
-        }
-        Ok(Sync::AccountMismatch) => {
-            eprintln!("tku: warning: in-session login changed account; not syncing to the stash");
-        }
-        Err(e) => {
-            eprintln!("tku: warning: could not sync credentials back to the stash: {e}");
-            return false;
-        }
-    }
-    true
+    synced: &mut Option<String>,
+) {
+    let mut err = io::stderr();
+    let _ = match try_sync_back(live, claude_json, stash, name, expected, synced) {
+        Ok(Sync::Written(None)) => writeln!(
+            err,
+            "tku: synced refreshed credentials for '{name}' back to the stash"
+        ),
+        Ok(Sync::Written(Some(kept))) => writeln!(
+            err,
+            "tku: synced refreshed credentials for '{name}' back to the stash; \
+             the other login it held is at {}",
+            redact(&kept)
+        ),
+        Ok(Sync::Unchanged) => Ok(()),
+        Ok(Sync::LoggedOut) => writeln!(
+            err,
+            "tku: warning: in-session credentials look logged-out; not syncing to the stash"
+        ),
+        Ok(Sync::AccountMismatch) => writeln!(
+            err,
+            "tku: warning: in-session login changed account; not syncing to the stash"
+        ),
+        Err(e) => writeln!(
+            err,
+            "tku: warning: could not sync credentials back to the stash: {e:#}"
+        ),
+    };
 }
 
+/// `synced` is the access token session and stash last had in common, if known.
 fn try_sync_back(
     live: &creds::Store,
     claude_json: &Path,
     stash: &Path,
+    name: &str,
     expected: (&str, &str),
+    synced: &mut Option<String>,
 ) -> Result<Sync> {
     let Some(bytes) = live.read()? else {
         return Ok(Sync::Unchanged);
@@ -545,35 +702,53 @@ fn try_sync_back(
     let Some(login) = parse_login(&bytes) else {
         return Ok(Sync::LoggedOut);
     };
-    let current = fs::read(stash).ok().and_then(|b| parse_login(&b));
-    if current.map(|l| l.access_token) == Some(login.access_token.clone()) {
+    if synced.as_ref() == Some(&login.access_token) {
         return Ok(Sync::Unchanged);
     }
-    // If the in-session identity witness disagrees with the account we seeded,
-    // a /login as someone else happened inside the exec: don't overwrite this
-    // account's stash. Absent field: best-effort, proceed.
-    let (id, org_uuid) = expected;
-    if let Some(ids) = accounts::oauth_ids_at(claude_json) {
-        let mismatch = if id == org_uuid {
+    let stashed = match fs::read(stash) {
+        Ok(b) => parse_login(&b).map(|l| (l.access_token, b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("read {}", redact(stash))),
+    };
+    if stashed.as_ref().map(|(token, _)| token) == Some(&login.access_token) {
+        return Ok(Sync::Unchanged);
+    }
+    if names_another_account(claude_json, expected) {
+        return Ok(Sync::AccountMismatch);
+    }
+    let kept = match stashed {
+        Some((token, bytes)) if synced.as_ref() != Some(&token) => {
+            Some(accounts::keep_login(name, &bytes)?)
+        }
+        _ => None,
+    };
+    atomic_write(stash, &bytes, Some(0o600)).with_context(|| format!("write {}", redact(stash)))?;
+    if let Some(dir) = stash.parent() {
+        sync_dir(dir).with_context(|| format!("sync {}", redact(dir)))?;
+    }
+    *synced = Some(login.access_token);
+    Ok(Sync::Written(kept))
+}
+
+/// Whether a `/login` as someone else happened in the session. False without an identity.
+fn names_another_account(claude_json: &Path, (id, org_uuid): (&str, &str)) -> bool {
+    accounts::oauth_ids_at(claude_json).is_some_and(|ids| {
+        if id == org_uuid {
             ids.org_uuid.is_some_and(|seen| seen != org_uuid)
         } else {
             ids.id().is_some_and(|seen| seen != id)
-        };
-        if mismatch {
-            return Ok(Sync::AccountMismatch);
         }
-    }
-    atomic_write(stash, &bytes, Some(0o600)).with_context(|| format!("write {}", redact(stash)))?;
-    Ok(Sync::Written)
+    })
 }
 
-struct Login {
-    access_token: String,
+pub(crate) struct Login {
+    pub(crate) access_token: String,
+    expires_at: f64,
 }
 
 /// Parse a credentials blob only if it is a complete, usable login. Guards
 /// against syncing a logged-out or torn (half-written) file back to the stash.
-fn parse_login(bytes: &[u8]) -> Option<Login> {
+pub(crate) fn parse_login(bytes: &[u8]) -> Option<Login> {
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let oauth = v.get("claudeAiOauth")?;
     let access = oauth
@@ -584,174 +759,140 @@ fn parse_login(bytes: &[u8]) -> Option<Login> {
         .get("refreshToken")
         .and_then(|t| t.as_str())
         .filter(|s| !s.is_empty())?;
-    oauth
+    let expires_at = oauth
         .get("expiresAt")
         .and_then(serde_json::Value::as_f64)
         .filter(|n| *n > 0.0)?;
     Some(Login {
         access_token: access.to_string(),
+        expires_at,
     })
 }
 
 // --- Signals ---
 
+/// Bit n stands for signal n, so SIGTERM and SIGHUP cannot replace each other.
 #[cfg(unix)]
-fn ignore_parent_signals() {
-    // SAFETY: SIG_IGN only changes signal disposition; no memory is touched.
-    // The child restores SIG_DFL in pre_exec, so claude still handles Ctrl-C.
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-        libc::signal(libc::SIGTERM, libc::SIG_IGN);
-    }
+static PENDING: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+extern "C" fn note_signal(signal: libc::c_int) {
+    PENDING.fetch_or(1 << signal, Ordering::Relaxed);
 }
 
-#[cfg(not(unix))]
-fn ignore_parent_signals() {}
-
+/// Survive the signals that end a session. `cmd` starts with the dispositions from before the call.
 #[cfg(unix)]
-fn reset_child_signals(cmd: &mut Command) {
+fn outlive_signals(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
-    // SAFETY: pre_exec runs in the forked child before exec. `signal` is
-    // async-signal-safe and only restores default disposition so the launched
-    // process handles terminal signals normally despite the parent ignoring
-    // them.
+
+    let note = note_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    let handlers = [
+        (libc::SIGINT, libc::SIG_IGN),
+        (libc::SIGQUIT, libc::SIG_IGN),
+        (libc::SIGTERM, note),
+        (libc::SIGHUP, note),
+        // Ignored, it makes the kernel reap the child and lose its exit status.
+        (libc::SIGCHLD, libc::SIG_DFL),
+    ];
+    // SAFETY: zeroed is a valid `sigaction`, pointers are to live locals, the handler is one atomic operation.
+    let previous = unsafe {
+        handlers.map(|(signal, handler)| {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut old);
+            if old.sa_sigaction != libc::SIG_IGN || signal == libc::SIGCHLD {
+                let mut new: libc::sigaction = std::mem::zeroed();
+                new.sa_sigaction = handler;
+                new.sa_flags = libc::SA_RESTART;
+                libc::sigaction(signal, &new, std::ptr::null_mut());
+            }
+            (signal, old)
+        })
+    };
+    // SAFETY: sigaction is async-signal-safe, and the closure allocates nothing.
     unsafe {
-        cmd.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        cmd.pre_exec(move || {
+            for (signal, old) in &previous {
+                libc::sigaction(*signal, old, std::ptr::null_mut());
+            }
             Ok(())
         });
     }
 }
 
 #[cfg(not(unix))]
-fn reset_child_signals(_cmd: &mut Command) {}
+fn outlive_signals(_cmd: &mut Command) {}
 
-// --- Per-account advisory lock (pidfile + liveness check) ---
+/// `child` must not have been reaped.
+#[cfg(unix)]
+fn forward_signals(child: &Child) {
+    let pending = PENDING.swap(0, Ordering::Relaxed);
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        if pending & (1 << signal) != 0 {
+            // SAFETY: kill touches no memory, and the pid is that of an unreaped child.
+            unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn forward_signals(_child: &Child) {}
+
+/// The lock on account `name` that a session holds while it runs. `Ok(None)`
+/// while another process holds it.
+pub(crate) fn lock_exec(name: &str) -> Result<Option<FileLock>> {
+    let path = crate::paths::exec_lock_file(TOOL, name)
+        .context("cannot determine the config dir for the account lock")?;
+    FileLock::try_acquire(&path).with_context(|| format!("lock {}", redact(&path)))
+}
+
+/// Config dirs of `account exec <name>`: the reused one, and ephemeral ones a
+/// killed session left behind.
+pub(crate) fn exec_dirs(name: &str) -> Result<Vec<PathBuf>> {
+    let Some(parent) = crate::paths::spawn_dir(TOOL) else {
+        return Ok(Vec::new());
+    };
+    let entries = match fs::read_dir(&parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", redact(&parent))),
+    };
+    let ephemeral = format!(".{name}.");
+    Ok(entries
+        .flatten()
+        .filter(|e| {
+            let dir = e.file_name();
+            dir == name || dir.to_string_lossy().starts_with(&ephemeral)
+        })
+        .map(|e| e.path())
+        .collect())
+}
 
 /// The spawn dir for Claude, created owner-only if missing.
-pub(crate) fn private_spawn_dir() -> Result<PathBuf> {
+fn private_spawn_dir() -> Result<PathBuf> {
     let parent = crate::paths::spawn_dir(TOOL)
         .context("cannot determine a private runtime dir (set $XDG_RUNTIME_DIR or $HOME)")?;
-    create_dir_secure(&parent).with_context(|| format!("create {}", redact(&parent)))?;
+    create_private_dir(&parent).with_context(|| format!("create {}", redact(&parent)))?;
     ensure_private_dir(&parent)?;
     Ok(parent)
 }
 
-/// Per-account lockfile inside `private_spawn_dir`.
-pub(crate) fn lock_path(parent: &Path, name: &str) -> PathBuf {
-    parent.join(format!("{name}.lock"))
-}
-
-// A recycled PID could in theory keep a stale lock looking live; clear it by
-// removing the lockfile at its printed path.
-pub(crate) struct SpawnLock {
-    path: PathBuf,
-}
-
-impl SpawnLock {
-    /// O_EXCL pidfile lock. Returns `Ok(None)` when a live process already
-    /// holds it; clears a stale lock left by a dead holder and retries.
-    pub(crate) fn acquire(path: &Path) -> Result<Option<Self>> {
-        for _ in 0..8 {
-            match write_pidfile(path) {
-                Ok(()) => {
-                    return Ok(Some(Self {
-                        path: path.to_path_buf(),
-                    }))
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    match read_pid(path) {
-                        Some(pid) if pid_alive(pid) => return Ok(None),
-                        _ => {
-                            // Stale or unreadable: clear it and retry.
-                            let _ = fs::remove_file(path);
-                        }
-                    }
-                }
-                Err(e) => return Err(anyhow!("acquire lock {}: {}", redact(path), e)),
-            }
-        }
-        bail!(
-            "could not acquire the lock at {} after repeated stale-lock cleanup",
-            redact(path)
-        )
-    }
-
-    /// `acquire`, retried until `wait` has passed. Returns `Ok(None)` on timeout;
-    /// `on_wait` gets the time waited so far before each retry.
-    pub(crate) fn acquire_wait(
-        path: &Path,
-        wait: Duration,
-        on_wait: impl Fn(Duration),
-    ) -> Result<Option<Self>> {
-        let started = Instant::now();
-        loop {
-            if let Some(lock) = Self::acquire(path)? {
-                return Ok(Some(lock));
-            }
-            let waited = started.elapsed();
-            if waited >= wait {
-                return Ok(None);
-            }
-            on_wait(waited);
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-}
-
-impl Drop for SpawnLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn write_pidfile(path: &Path) -> io::Result<()> {
-    use io::Write;
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path)?;
-    write!(f, "{}", std::process::id())?;
-    Ok(())
-}
-
-fn read_pid(path: &Path) -> Option<u32> {
-    fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-#[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    // SAFETY: `kill` with signal 0 performs permission/existence checks only;
-    // it sends no signal and touches no memory.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        return true;
-    }
-    // EPERM: the process exists but we may not signal it (still alive).
-    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
-    true
-}
-
 // --- Ephemeral dir ---
 
-struct EphemeralGuard {
-    path: PathBuf,
-    active: bool,
-}
+/// Deletes the dir on drop, unless that would lose a login.
+struct EphemeralGuard(PathBuf);
 
 impl Drop for EphemeralGuard {
     fn drop(&mut self) {
-        if self.active {
-            let _ = fs::remove_dir_all(&self.path);
+        if login_is_saved(&creds::isolated(&self.0)) {
+            // A Keychain item is named after the dir and has to go first.
+            let _ = delete_login(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        } else {
+            let _ = writeln!(
+                io::stderr(),
+                "tku: warning: kept {} because its login is not saved anywhere else",
+                redact(&self.0)
+            );
         }
     }
 }
@@ -803,21 +944,6 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn ensure_private_dir(_path: &Path) -> Result<()> {
     Ok(())
-}
-
-fn create_dir_secure(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(path)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path)
-    }
 }
 
 fn create_dir_excl(path: &Path) -> io::Result<()> {
@@ -933,16 +1059,16 @@ mod tests {
     }
 
     #[test]
-    fn guard_prefers_an_applicable_block_over_the_switch_log() {
+    fn guard_trusts_the_switch_log_over_a_block_naming_another_account() {
         let resolved = account("acct-1@org-1", "org-1");
         let provisional = account("org-1", "org-1");
 
-        assert!(!is_already_live(
+        assert!(is_already_live(
             &resolved,
             Some(&ids(Some("acct-2"), Some("org-1"))),
             Some("acct-1@org-1")
         ));
-        assert!(!is_already_live(
+        assert!(is_already_live(
             &provisional,
             Some(&ids(None, Some("org-2"))),
             Some("org-1")
@@ -1304,30 +1430,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lock_blocks_second_holder_and_clears_stale() {
-        let root = scratch("lock");
-        let path = root.join("acct.lock");
-
-        let held = SpawnLock::acquire(&path).unwrap().unwrap();
-        // Second acquire while the first is live (our own PID) is refused.
-        assert!(SpawnLock::acquire(&path).unwrap().is_none());
-        drop(held);
-        assert!(!path.exists());
-
-        // A stale pidfile with a dead PID is cleared and re-acquired.
-        fs::write(&path, "2147483646").unwrap();
-        let re = SpawnLock::acquire(&path).unwrap();
-        assert!(re.is_some());
-
-        fs::remove_dir_all(&root).unwrap();
-    }
-
     fn login_blob(token: &str) -> String {
         format!(
             "{{\"claudeAiOauth\":{{\"accessToken\":\"{token}\",\
              \"refreshToken\":\"r-{token}\",\"expiresAt\":9999999999}}}}"
         )
+    }
+
+    /// The token these stashes are seeded with.
+    fn old() -> Option<String> {
+        Some("old".to_string())
     }
 
     const RESOLVED: (&str, &str) = ("acct-1@org-1", "org-1");
@@ -1383,15 +1495,15 @@ mod tests {
         // Unchanged token: no write.
         fs::write(&spawn_creds, login_blob("old")).unwrap();
         assert!(matches!(
-            try_sync_back(&live, &cj, &stash, RESOLVED).unwrap(),
+            try_sync_back(&live, &cj, &stash, "a", RESOLVED, &mut old()).unwrap(),
             Sync::Unchanged
         ));
 
         // Complete rotated login: mirrored back.
         fs::write(&spawn_creds, login_blob("new")).unwrap();
         assert!(matches!(
-            try_sync_back(&live, &cj, &stash, RESOLVED).unwrap(),
-            Sync::Written
+            try_sync_back(&live, &cj, &stash, "a", RESOLVED, &mut old()).unwrap(),
+            Sync::Written(None)
         ));
         assert_eq!(
             parse_login(&fs::read(&stash).unwrap())
@@ -1400,10 +1512,23 @@ mod tests {
             "new"
         );
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |m| fs::set_permissions(&root, fs::Permissions::from_mode(m)).unwrap();
+            fs::write(&stash, login_blob("old")).unwrap();
+            // Files can be written, but the dir cannot be opened for the sync.
+            mode(0o300);
+            let result = try_sync_back(&live, &cj, &stash, "a", RESOLVED, &mut old());
+            mode(0o700);
+            let err = result.err().expect("the dir was not synced").to_string();
+            assert!(err.starts_with("sync "), "{err}");
+        }
+
         // Missing spawn creds: no-op.
         fs::remove_file(&spawn_creds).unwrap();
         assert!(matches!(
-            try_sync_back(&live, &cj, &stash, RESOLVED).unwrap(),
+            try_sync_back(&live, &cj, &stash, "a", RESOLVED, &mut old()).unwrap(),
             Sync::Unchanged
         ));
 
@@ -1417,7 +1542,7 @@ mod tests {
         let live = creds::Store::File(spawn_creds.clone());
         let cj = root.join(".claude.json");
         let stash = root.join("stash.json");
-        fs::write(&stash, login_blob("good")).unwrap();
+        fs::write(&stash, login_blob("old")).unwrap();
         fs::write(&cj, claude_json_with("acct-1", "org-1")).unwrap();
 
         let bad = [
@@ -1435,7 +1560,7 @@ mod tests {
         for blob in bad {
             fs::write(&spawn_creds, blob).unwrap();
             assert!(matches!(
-                try_sync_back(&live, &cj, &stash, RESOLVED).unwrap(),
+                try_sync_back(&live, &cj, &stash, "a", RESOLVED, &mut old()).unwrap(),
                 Sync::LoggedOut
             ));
         }
@@ -1444,7 +1569,7 @@ mod tests {
             parse_login(&fs::read(&stash).unwrap())
                 .unwrap()
                 .access_token,
-            "good"
+            "old"
         );
 
         fs::remove_dir_all(&root).unwrap();
@@ -1461,7 +1586,7 @@ mod tests {
             fs::write(&stash, login_blob("old")).unwrap();
             fs::write(&spawn_creds, login_blob("new")).unwrap();
             fs::write(&cj, claude_json).unwrap();
-            try_sync_back(&live, &cj, &stash, expected).unwrap()
+            try_sync_back(&live, &cj, &stash, "a", expected, &mut old()).unwrap()
         };
 
         // Resolved account: another seat in the same org is a mismatch.
@@ -1478,7 +1603,7 @@ mod tests {
         );
         assert!(matches!(
             check(&claude_json_with("acct-1", "org-1"), RESOLVED),
-            Sync::Written
+            Sync::Written(None)
         ));
         // Resolved account: the same person in another org is a mismatch.
         assert!(matches!(
@@ -1493,18 +1618,18 @@ mod tests {
         ));
         assert!(matches!(
             check(&claude_json_with("acct-2", "org-1"), PROVISIONAL),
-            Sync::Written
+            Sync::Written(None)
         ));
 
         // Absent field: best-effort proceed.
         let org_only = "{\"oauthAccount\":{\"organizationUuid\":\"org-other\"}}";
-        assert!(matches!(check(org_only, RESOLVED), Sync::Written));
+        assert!(matches!(check(org_only, RESOLVED), Sync::Written(None)));
         let acct_only = "{\"oauthAccount\":{\"accountUuid\":\"acct-2\"}}";
-        assert!(matches!(check(acct_only, PROVISIONAL), Sync::Written));
-        assert!(matches!(check(acct_only, RESOLVED), Sync::Written));
+        assert!(matches!(check(acct_only, PROVISIONAL), Sync::Written(None)));
+        assert!(matches!(check(acct_only, RESOLVED), Sync::Written(None)));
         assert!(matches!(
             check("{\"projects\":{}}", RESOLVED),
-            Sync::Written
+            Sync::Written(None)
         ));
 
         fs::remove_dir_all(&root).unwrap();
@@ -1536,8 +1661,8 @@ mod tests {
         fs::write(root.join("out.1"), format!("{}\n", login_blob("new"))).unwrap();
 
         assert!(matches!(
-            try_sync_back(&live, &cj, &stash, RESOLVED).unwrap(),
-            Sync::Written
+            try_sync_back(&live, &cj, &stash, "a", RESOLVED, &mut old()).unwrap(),
+            Sync::Written(None)
         ));
         assert_eq!(fs::read(&stash).unwrap(), login_blob("new").as_bytes());
 
@@ -1572,10 +1697,8 @@ mod tests {
         let root = scratch("spawn-fail");
         let live = fake_keychain(&root);
         let mut cmd = Command::new(root.join("no-such-program"));
-        let err = spawn_child(&mut cmd, &live, "no-such-program")
-            .err()
-            .unwrap();
-        assert!(err.to_string().contains("run 'no-such-program'"));
+        let code = spawn_child(&mut cmd, &live, "no-such-program").err();
+        assert_eq!(code, Some(127));
         assert_eq!(fs::read_to_string(root.join("calls")).unwrap().trim(), "1");
         let argv = fs::read_to_string(root.join("argv.1")).unwrap();
         assert_eq!(argv.lines().next(), Some("delete-generic-password"));
@@ -1592,5 +1715,208 @@ mod tests {
         assert!(path.exists());
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_account_without_identity_syncs_back() {
+        let f = Fixture::new("no-identity");
+        let live_config = format!(
+            "{{\"projects\":{{}},{}",
+            &claude_json_with("acct-live", "org-live")[1..]
+        );
+        fs::write(&f.claude_json, live_config).unwrap();
+        fs::write(&f.stash, login_blob("old")).unwrap();
+        let mut synced = Seed {
+            dir: &f.dir,
+            live: &f.live,
+            stash_creds: &f.stash,
+            claude_home: &f.claude_home,
+            claude_json: &f.claude_json,
+            oauth_account: None,
+            transcripts: None,
+            clean: true,
+            copy: false,
+        }
+        .apply()
+        .unwrap();
+        assert_eq!(synced, old());
+
+        let config = f.dir.join(".claude.json");
+        assert_eq!(
+            fs::read_to_string(&config).unwrap().trim(),
+            "{\n  \"projects\": {}\n}"
+        );
+        fs::write(f.dir.join(CREDS_FILE), login_blob("new")).unwrap();
+        let result = try_sync_back(&f.live, &config, &f.stash, "a", PROVISIONAL, &mut synced);
+        assert!(matches!(result.unwrap(), Sync::Written(None)));
+        assert_eq!(fs::read(&f.stash).unwrap(), login_blob("new").as_bytes());
+    }
+
+    fn login_until(token: &str, expires_at: u64) -> String {
+        login_blob(token).replace("9999999999", &expires_at.to_string())
+    }
+
+    /// The registered account "work", the only one, with `login` in its stash.
+    fn register_work(login: &str) -> (Registry, Account, PathBuf) {
+        let file = crate::paths::registry_file(TOOL).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let account = serde_json::json!({
+            "name": "work", "id": "acct-1@org-1", "org_uuid": "org-1",
+            "added_at": "2026-01-01T00:00:00Z", "last_used_at": "2026-01-01T00:00:00Z",
+        });
+        let body = serde_json::json!({ "version": 2, "accounts": [account] });
+        fs::write(&file, body.to_string()).unwrap();
+        let stash = accounts::stashed_creds_path(TOOL, "work").unwrap();
+        fs::write(&stash, login).unwrap();
+        let registry = accounts::try_load_registry(TOOL).unwrap();
+        let account = accounts::registered(&registry, "work").unwrap();
+        (registry, account, stash)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn leave_login(dir: &str, login: &str, claude_json: &str) -> PathBuf {
+        let dir = private_spawn_dir().unwrap().join(dir);
+        create_private_dir(&dir).unwrap();
+        fs::write(dir.join(CREDS_FILE), login).unwrap();
+        fs::write(dir.join(".claude.json"), claude_json).unwrap();
+        dir.join(CREDS_FILE)
+    }
+
+    /// The `.previous` files with their content.
+    fn kept() -> Vec<(String, String)> {
+        let dir = crate::paths::accounts_dir(TOOL).unwrap();
+        let mut kept: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".previous"))
+            .map(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                (name, fs::read_to_string(p).unwrap())
+            })
+            .collect();
+        kept.sort();
+        kept
+    }
+
+    #[test]
+    fn a_session_that_never_rotated_leaves_the_stash_alone() {
+        crate::storage::with_scratch_home("not-rotated", || {
+            let (_, _, stash) = register_work(&login_blob("newer"));
+            let root = scratch("not-rotated");
+            let file = root.join(CREDS_FILE);
+            let live = creds::Store::File(file.clone());
+            let cj = root.join(".claude.json");
+            let mut synced = old();
+            let mut sync = || try_sync_back(&live, &cj, &stash, "work", RESOLVED, &mut synced);
+
+            fs::write(&file, login_blob("old")).unwrap();
+            assert!(matches!(sync().unwrap(), Sync::Unchanged));
+            assert_eq!(fs::read_to_string(&stash).unwrap(), login_blob("newer"));
+
+            fs::write(&file, login_blob("rotated")).unwrap();
+            assert!(matches!(sync().unwrap(), Sync::Written(Some(_))));
+            assert_eq!(fs::read_to_string(&stash).unwrap(), login_blob("rotated"));
+            let previous = "work.previous.credentials.json".to_string();
+            assert_eq!(kept(), [(previous, login_blob("newer"))]);
+
+            // What the session wrote itself is not another login.
+            fs::write(&file, login_blob("again")).unwrap();
+            assert!(matches!(sync().unwrap(), Sync::Written(None)));
+            assert_eq!(kept().len(), 1);
+
+            fs::remove_dir_all(&root).unwrap();
+        });
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_newer_leftover_login_reaches_the_stash() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::storage::with_scratch_home("leftover", || {
+            let (registry, account, stash) = register_work(&login_until("spent", 100));
+            let own = claude_json_with("acct-1", "org-1");
+            let read = || fs::read_to_string(&stash).unwrap();
+
+            for (token, expires_at) in [("older", 99), ("same-age", 100)] {
+                let left = leave_login("work", &login_until(token, expires_at), &own);
+                recover_logins(&registry, &account).unwrap();
+                assert_eq!(read(), login_until("spent", 100));
+                assert!(!left.exists());
+            }
+
+            // Killed ephemeral sessions count as well; the newest login wins.
+            let newer = leave_login("work", &login_until("newer", 101), &own);
+            let newest = leave_login(".work.1.0.1", &login_until("newest", 102), "{}");
+            let accounts_dir = stash.parent().unwrap();
+            let mode = |m| fs::set_permissions(accounts_dir, fs::Permissions::from_mode(m));
+            mode(0o500).unwrap();
+            let failed = recover_logins(&registry, &account);
+            mode(0o700).unwrap();
+            let err = format!("{:#}", failed.unwrap_err());
+            assert!(err.contains("cannot save the login"), "{err}");
+            assert_eq!(read(), login_until("spent", 100));
+            assert!(newer.exists() && newest.exists());
+
+            recover_logins(&registry, &account).unwrap();
+            assert_eq!(read(), login_until("newest", 102));
+            assert!(!newer.exists() && !newest.exists());
+            let previous = |n: &str, token: &str, expires_at| {
+                let file = format!("work.previous{n}.credentials.json");
+                (file, login_until(token, expires_at))
+            };
+            assert_eq!(
+                kept(),
+                [
+                    previous("-2", "same-age", 100),
+                    previous("-3", "spent", 100),
+                    previous("-4", "newer", 101),
+                    previous("", "older", 99),
+                ]
+            );
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_leftover_login_of_another_account_is_kept() {
+        crate::storage::with_scratch_home("leftover-other", || {
+            let (mut registry, account, stash) = register_work(&login_until("work", 100));
+            registry.switch_log.push(accounts::SwitchEntry {
+                at: chrono::Utc::now(),
+                id: account.id.clone(),
+                name: account.name.clone(),
+                source: accounts::SwitchSource::Explicit,
+            });
+            let other = claude_json_with("acct-2", "org-1");
+
+            for _ in 0..2 {
+                let left = leave_login("work", &login_until("other", 200), &other);
+                recover_logins(&registry, &account).unwrap();
+                assert!(!left.exists());
+            }
+
+            assert_eq!(
+                fs::read_to_string(&stash).unwrap(),
+                login_until("work", 100)
+            );
+            let owner = "@unknown.previous.credentials.json".to_string();
+            assert_eq!(kept(), [(owner, login_until("other", 200))]);
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn exec_refuses_the_live_token() {
+        crate::storage::with_scratch_home("exec-live-token", || {
+            register_work(&login_blob("same"));
+            let live = creds::live().unwrap();
+            live.write(login_blob("same").as_bytes()).unwrap();
+
+            let command = vec!["true".to_string()];
+            let err = run("work", false, true, false, command).unwrap_err();
+
+            assert!(err.to_string().contains("active ~/.claude login"), "{err}");
+            assert!(!crate::paths::spawn_dir(TOOL).unwrap().exists());
+        });
     }
 }

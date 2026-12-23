@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::cli::Command;
 use crate::cost::PricingMap;
@@ -24,31 +25,31 @@ pub fn short_model_name(model: &str) -> String {
 /// Bucket key for grouping records.
 /// For daily/monthly: the date/month string.
 /// For session: "project | session_id".
-pub fn bucket_key(record: &UsageRecord, mode: &Command) -> String {
+pub fn bucket_key<'a>(record: &'a UsageRecord, mode: &Command) -> Cow<'a, str> {
     match mode {
-        Command::Daily => record.timestamp.format("%Y-%m-%d").to_string(),
-        Command::Monthly => record.timestamp.format("%Y-%m").to_string(),
-        Command::Session => format!("{} | {}", record.project, record.session_id),
-        Command::Model => record.model.clone(),
-        Command::ModelBurn { .. } => record.model.clone(),
-        Command::Watch { .. } => "watch".to_string(),
-        Command::Bar { .. } => "bar".to_string(),
-        Command::Plot { .. } => "plot".to_string(),
-        Command::Subscription { .. } => "subscription".to_string(),
-        Command::Account { .. } => "account".to_string(),
-        Command::Scrub { .. } => "scrub".to_string(),
-        Command::Cache { .. } => "cache".to_string(),
+        Command::Daily => record.timestamp.format("%Y-%m-%d").to_string().into(),
+        Command::Monthly => record.timestamp.format("%Y-%m").to_string().into(),
+        Command::Session => format!("{} | {}", record.project, record.session_id).into(),
+        Command::Model => record.model.as_str().into(),
+        Command::ModelBurn { .. } => record.model.as_str().into(),
+        Command::Watch { .. } => "watch".into(),
+        Command::Bar { .. } => "bar".into(),
+        Command::Plot { .. } => "plot".into(),
+        Command::Subscription { .. } => "subscription".into(),
+        Command::Account { .. } => "account".into(),
+        Command::Scrub { .. } => "scrub".into(),
+        Command::Cache { .. } => "cache".into(),
     }
 }
 
 /// All per-key state accumulated during the hot loop, bundled to avoid
 /// maintaining four separate maps keyed by the same string.
 #[derive(Default)]
-struct BucketState {
+struct BucketState<'a> {
     bucket: AggregatedBucket,
-    projects: HashSet<String>,
-    tools: HashSet<String>,
-    model_details: HashMap<String, ModelBucketDetail>,
+    projects: BTreeSet<&'a str>,
+    tools: BTreeSet<&'static str>,
+    model_details: HashMap<&'a str, ModelBucketDetail>,
 }
 
 pub fn aggregate(
@@ -56,13 +57,12 @@ pub fn aggregate(
     mode: &Command,
     pricing: &dyn PricingMap,
 ) -> BTreeMap<String, AggregatedBucket> {
-    let mut states: HashMap<String, BucketState> = HashMap::new();
+    let mut states: HashMap<Cow<str>, BucketState> = HashMap::new();
 
     for r in records {
         let key = bucket_key(r, mode);
         let record_cost = pricing.cost_for_record(r);
 
-        // Single entry lookup per record — no extra clones
         let state = states.entry(key).or_default();
 
         state.bucket.accumulate(
@@ -73,15 +73,13 @@ pub fn aggregate(
             record_cost,
         );
 
-        state.projects.insert(r.project.clone());
-        // `tools` is a Vec<String> on AggregatedBucket for display; convert
-        // from the typed enum at insertion time.
-        state.tools.insert(r.provider.as_str().to_string());
+        state.projects.insert(&r.project);
+        state.tools.insert(r.provider.as_str());
 
         // Per-model detail
         let detail = state
             .model_details
-            .entry(r.model.clone())
+            .entry(&r.model)
             .or_insert_with(|| ModelBucketDetail {
                 model: r.model.clone(),
                 input_tokens: 0,
@@ -111,13 +109,46 @@ pub fn aggregate(
                     .unwrap_or(0.0)
                     .partial_cmp(&a.cost.unwrap_or(0.0))
                     .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.model.cmp(&b.model))
             });
             bucket.models = details.iter().map(|d| short_model_name(&d.model)).collect();
             bucket.details = details;
-            bucket.projects = state.projects.into_iter().collect();
-            bucket.tools = state.tools.into_iter().collect();
+            bucket.projects = state.projects.into_iter().map(String::from).collect();
+            bucket.tools = state.tools.into_iter().map(String::from).collect();
 
-            (key, bucket)
+            (key.into_owned(), bucket)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::test_support::{record, ts};
+    use crate::cost::ModelPricing;
+
+    struct NoPricing;
+    impl PricingMap for NoPricing {
+        fn get(&self, _: &str) -> Option<&ModelPricing> {
+            None
+        }
+    }
+
+    #[test]
+    fn project_order_is_stable() {
+        let names = ["h", "c", "a", "g", "e", "b", "f", "d"];
+        let records: Vec<UsageRecord> = names
+            .iter()
+            .map(|name| UsageRecord {
+                project: (*name).into(),
+                model: (*name).into(),
+                ..record(None, ts(0))
+            })
+            .collect();
+        let buckets = aggregate(&records, &Command::Daily, &NoPricing);
+        let bucket = &buckets["2026-01-01"];
+        let sorted = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        assert_eq!(bucket.projects, sorted);
+        assert_eq!(bucket.models, sorted);
+    }
 }

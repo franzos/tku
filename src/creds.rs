@@ -14,8 +14,9 @@ use directories::BaseDirs;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::accounts::redact;
+use crate::accounts::{access_token, redact};
 use crate::atomic_write::atomic_write;
+use crate::paths::create_private_dir;
 use crate::scrub::fingerprint::to_hex;
 
 pub const CREDS_FILE: &str = ".credentials.json";
@@ -96,17 +97,41 @@ impl Store {
 
     /// Replace `claudeAiOauth` in the current blob with the one in `stash`.
     pub fn write(&self, stash: &[u8]) -> Result<()> {
+        self.write_checked(stash, unchecked)
+    }
+
+    /// As `write`, but fails without writing when the current access token is
+    /// not `expected`; `None` stands for no login.
+    pub fn replace(&self, stash: &[u8], expected: Option<&str>) -> Result<()> {
+        self.write_checked(stash, |current| {
+            if current.and_then(access_token).as_deref() != expected {
+                bail!(
+                    "the live login ({}) changed while switching, run it again",
+                    self.describe()
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn write_checked(
+        &self,
+        stash: &[u8],
+        check: impl Fn(Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
         match self {
             Store::File(path) => {
-                let merged = merge_oauth(self.read()?.as_deref(), stash)?;
+                let current = self.read()?;
+                check(current.as_deref())?;
+                let merged = merge_oauth(current.as_deref(), stash)?;
                 if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)
+                    create_private_dir(parent)
                         .with_context(|| format!("cannot create {}", redact(parent)))?;
                 }
                 atomic_write(path, &merged, Some(0o600))
                     .with_context(|| format!("cannot write {}", redact(path)))
             }
-            Store::Keychain(k) => k.write(stash),
+            Store::Keychain(k) => k.write(stash, check),
         }
     }
 
@@ -121,6 +146,19 @@ impl Store {
         match self {
             Store::File(path) => redact(path),
             Store::Keychain(k) => format!("Keychain item \"{}\"", k.service),
+        }
+    }
+
+    /// Shell command that makes the login saved at `saved` the live one.
+    pub fn restore_command(&self, saved: &Path) -> String {
+        match self {
+            Store::File(path) => format!("cp {} {}", shell_path(saved), shell_path(path)),
+            Store::Keychain(k) => format!(
+                "security add-generic-password -U -a '{}' -s '{}' -w \"$(cat {})\"",
+                k.account,
+                k.service,
+                shell_path(saved)
+            ),
         }
     }
 
@@ -173,8 +211,10 @@ impl Keychain {
         Ok(Some(decode_hex(&blob).unwrap_or(blob)))
     }
 
-    fn write(&self, stash: &[u8]) -> Result<()> {
-        let merged = merge_oauth(self.read()?.as_deref(), stash)?;
+    fn write(&self, stash: &[u8], check: impl Fn(Option<&[u8]>) -> Result<()>) -> Result<()> {
+        let current = self.read()?;
+        check(current.as_deref())?;
+        let merged = merge_oauth(current.as_deref(), stash)?;
         let hex = to_hex(&merged);
         let line = format!(
             "add-generic-password -U -a \"{}\" -s \"{}\" -X \"{hex}\"",
@@ -324,6 +364,10 @@ fn resolve_account(user: Option<String>, os_user: impl FnOnce() -> Option<String
     }
 }
 
+fn unchecked(_: Option<&[u8]>) -> Result<()> {
+    Ok(())
+}
+
 fn merge_oauth(current: Option<&[u8]>, stash: &[u8]) -> Result<Vec<u8>> {
     let parsed: Value =
         serde_json::from_slice(stash).context("stashed credentials are not valid JSON")?;
@@ -355,6 +399,18 @@ fn decode_hex(s: &[u8]) -> Option<Vec<u8>> {
             .map(|p| (nibble(p[0]) << 4) | nibble(p[1]))
             .collect(),
     )
+}
+
+/// `path` as an unquoted shell word, its home prefix shortened to `~`.
+fn shell_path(path: &Path) -> String {
+    let mut word = String::new();
+    for c in redact(path).chars() {
+        if !(c.is_alphanumeric() || "/._-~@".contains(c)) {
+            word.push('\\');
+        }
+        word.push(c);
+    }
+    word
 }
 
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -645,7 +701,7 @@ mod tests {
         let mut back = stash.clone();
         back.push(b'\n');
         put(&dir, "out.3", &back);
-        k.write(&stash).unwrap();
+        k.write(&stash, unchecked).unwrap();
 
         let hex = to_hex(&stash);
         let line = add_line(&account, &hex);
@@ -665,7 +721,7 @@ mod tests {
         let k = keychain(&dir, &account);
         put(&dir, "code.1", "44");
         put(&dir, "out.3", &stash);
-        k.write(&stash).unwrap();
+        k.write(&stash, unchecked).unwrap();
 
         let hex = to_hex(&stash);
         let args = argv(&dir, 2);
@@ -694,7 +750,7 @@ mod tests {
         let k = keychain(&dir, "u");
         put(&dir, "code.1", "44");
         put(&dir, "out.3", b"{\"claudeAiOauth\":{\"a\":2}}\n");
-        let err = k.write(STASH).unwrap_err();
+        let err = k.write(STASH, unchecked).unwrap_err();
         assert!(err.to_string().contains("does not match"), "{err}");
     }
 
@@ -706,7 +762,7 @@ mod tests {
         put(&dir, CREDS_FILE, STASH);
         put(&dir, "code.1", "44");
         put(&dir, "code.3", "44");
-        assert!(k.write(STASH).is_err());
+        assert!(k.write(STASH, unchecked).is_err());
         assert_eq!(argv(&dir, 3)[0], "find-generic-password");
         assert_eq!(calls(&dir), 3);
         assert_eq!(fs::read(dir.join(CREDS_FILE)).unwrap(), STASH);
@@ -720,7 +776,7 @@ mod tests {
         put(&dir, CREDS_FILE, STASH);
         put(&dir, "code.1", "44");
         put(&dir, "out.3", STASH);
-        k.write(STASH).unwrap();
+        k.write(STASH, unchecked).unwrap();
         assert!(!dir.join(CREDS_FILE).exists());
     }
 
@@ -734,8 +790,8 @@ mod tests {
         put(&dir, "code.2", "36");
         put(&dir, "code.3", "44");
         put(&dir, "code.4", "1");
-        assert!(is_locked(&k.write(STASH).unwrap_err()));
-        assert!(!is_locked(&k.write(STASH).unwrap_err()));
+        assert!(is_locked(&k.write(STASH, unchecked).unwrap_err()));
+        assert!(!is_locked(&k.write(STASH, unchecked).unwrap_err()));
         assert_eq!(calls(&dir), 4);
         assert_eq!(fs::read(dir.join(CREDS_FILE)).unwrap(), STASH);
     }
@@ -831,5 +887,58 @@ mod tests {
         k.timeout = Duration::from_millis(50);
         let err = k.read().unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn restore_command_quotes_paths_with_spaces() {
+        let saved = Path::new("/a dir/x.previous.credentials.json");
+        let file = Store::File(PathBuf::from("/h/.claude/.credentials.json"));
+        assert_eq!(
+            file.restore_command(saved),
+            "cp /a\\ dir/x.previous.credentials.json /h/.claude/.credentials.json"
+        );
+        let keychain = Store::Keychain(Keychain {
+            program: PathBuf::from(SECURITY),
+            account: "u".into(),
+            service: DEFAULT_SERVICE.into(),
+            file: PathBuf::from(CREDS_FILE),
+            timeout: TIMEOUT,
+        });
+        assert_eq!(
+            keychain.restore_command(saved),
+            "security add-generic-password -U -a 'u' -s 'Claude Code-credentials' \
+             -w \"$(cat /a\\ dir/x.previous.credentials.json)\""
+        );
+    }
+
+    #[test]
+    fn replace_stops_when_the_login_changed() {
+        let _g = lock();
+        let blob = |t: &str| format!(r#"{{"claudeAiOauth":{{"accessToken":"{t}"}}}}"#);
+        let new = blob("new");
+
+        let dir = scratch("replace-file");
+        let path = dir.join(CREDS_FILE);
+        let store = Store::File(path.clone());
+        fs::write(&path, blob("rotated")).unwrap();
+        for expected in [Some("old"), None] {
+            let err = store.replace(new.as_bytes(), expected).unwrap_err();
+            assert!(err.to_string().contains("run it again"), "{err}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), blob("rotated"));
+        }
+        store.replace(new.as_bytes(), Some("rotated")).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), new);
+        fs::remove_file(&path).unwrap();
+        assert!(store.replace(new.as_bytes(), Some("old")).is_err());
+        store.replace(new.as_bytes(), None).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        let dir = scratch("replace-keychain");
+        put(&dir, "out.1", blob("rotated"));
+        let store = Store::Keychain(keychain(&dir, "u"));
+        assert!(store.replace(new.as_bytes(), Some("old")).is_err());
+        // One call, the read.
+        assert_eq!(fs::read_to_string(dir.join("calls")).unwrap().trim(), "1");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

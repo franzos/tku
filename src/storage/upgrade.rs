@@ -2,16 +2,16 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 
-use super::bitcode_store::{self, BitcodeStorage, ProviderCache};
+use super::bitcode_store::{self, BitcodeStorage, CachedFile, ProviderCache};
 use super::relocate::with_suffix;
 use super::{format, Storage};
-use crate::atomic_write::{atomic_write, sync_dir};
+use crate::atomic_write::{atomic_write, create_synced, sync_dir};
 use crate::dedup::Tokens;
 use crate::paths;
 use crate::progress::Progress;
@@ -277,14 +277,12 @@ fn upgrade_provider(
     Ok(Some(format!("{name}: {}", parts.join(", "))))
 }
 
-/// Union of keys; the newer `mtime_secs` wins, `from` on a tie.
+/// Union of keys; an entry with records wins over one without, then the newer
+/// `mtime_secs`, then `from`.
 fn fold(into: &mut ProviderCache, from: ProviderCache) {
     for (key, cf) in from.files {
-        if into
-            .files
-            .get(&key)
-            .is_some_and(|m| m.mtime_secs > cf.mtime_secs)
-        {
+        let rank = |cf: &CachedFile| (!cf.records.is_empty(), cf.mtime_secs);
+        if into.files.get(&key).is_some_and(|m| rank(m) > rank(&cf)) {
             continue;
         }
         into.files.insert(key, cf);
@@ -322,22 +320,9 @@ fn has_backup(dir: &Path, provider: &str) -> io::Result<bool> {
 /// synced copy otherwise. `path` itself stays in place.
 pub(super) fn preserve(path: &Path, kept: &Path) -> io::Result<()> {
     if fs::hard_link(path, kept).is_err() {
-        copy_synced(path, kept)?;
+        create_synced(kept, &fs::read(path)?, 0o600)?;
     }
     sync_dir(kept.parent().unwrap_or(Path::new(".")))
-}
-
-fn copy_synced(src: &Path, dst: &Path) -> io::Result<()> {
-    let data = fs::read(src)?;
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)?;
-    f.write_all(&data)
-        .and_then(|()| f.sync_all())
-        .inspect_err(|_| {
-            let _ = fs::remove_file(dst);
-        })
 }
 
 /// Upgrade a cache decoded from the legacy format in memory: merge each file's
@@ -455,7 +440,7 @@ impl Storage for Reparse {
             .insert(file_path.to_string_lossy().into_owned(), records);
     }
 
-    fn prune(&mut self, _provider: &str, _existing: &[PathBuf]) {}
+    fn prune(&mut self, _provider: &str) {}
 
     fn flush(&mut self) -> bool {
         true
@@ -478,7 +463,6 @@ impl Storage for Reparse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::bitcode_store::CachedFile;
     use crate::storage::{legacy, with_scratch_home};
 
     const FIXTURE_DIR: &str = "/home/user/.claude/projects/-home-user-git-app";
@@ -838,6 +822,21 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_entry_never_wins_a_merge() {
+        let full = |mtime| cache(&[("/k", mtime, vec![rec("m1", 1)])], false);
+        let empty = |mtime| cache(&[("/k", mtime, vec![])], false);
+        for (into_mtime, from_mtime) in [(1, 2), (2, 2), (2, 1)] {
+            let mut into = full(into_mtime);
+            fold(&mut into, empty(from_mtime));
+            assert_eq!(outputs(&into, "/k"), [("m1".into(), 1)]);
+
+            let mut into = empty(into_mtime);
+            fold(&mut into, full(from_mtime));
+            assert_eq!(outputs(&into, "/k"), [("m1".into(), 1)]);
+        }
+    }
+
+    #[test]
     fn undecodable_native_quarantine_is_set_aside() {
         with_scratch_home("upgrade-unreadable", || {
             let data = paths::data_dir().unwrap();
@@ -882,21 +881,28 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_native_write_leaves_the_store_legacy_and_pending() {
+        use std::os::unix::fs::PermissionsExt;
+
         with_scratch_home("upgrade-write-fails", || {
             let original = write_legacy(&[("/x/a.jsonl", 10, vec![rec("m1", 1)])]);
-            // Occupies `atomic_write`'s temp path, so the native write fails after `.legacy` exists.
-            let tmp = with_suffix(&store(), &format!(".{}.tmp", std::process::id()));
-            fs::create_dir(&tmp).unwrap();
+            let dir = paths::data_dir().unwrap();
+            let kept = with_suffix(&store(), ".legacy");
+            // Everything the upgrade creates before the native write exists, so only that write fails.
+            drop(bitcode_store::try_lock_store(&store(), Duration::ZERO).unwrap());
+            preserve(&store(), &kept).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
 
-            assert!(upgrade_stores(&quiet(), Duration::ZERO).is_err());
+            let result = upgrade_stores(&quiet(), Duration::ZERO);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.starts_with("write "), "{err}");
             assert_eq!(fs::read(store()).unwrap(), original);
             assert!(pending());
-            let kept = with_suffix(&store(), ".legacy");
             assert_eq!(fs::read(&kept).unwrap(), original);
 
-            fs::remove_dir(&tmp).unwrap();
             upgrade_stores(&quiet(), Duration::ZERO).unwrap();
             assert!(!pending());
             assert!(is_native_on_disk());
@@ -1154,6 +1160,12 @@ mod tests {
                 assert_eq!(formats(), [2, 2, 2]);
 
                 let kept = with_suffix(&db(), ".legacy");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::metadata(&kept).unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600);
+                }
                 let legacy = Connection::open(&kept).unwrap();
                 let version: i64 = legacy
                     .pragma_query_value(None, "user_version", |row| row.get(0))

@@ -9,12 +9,19 @@
 //! integration tests and sandboxed runs; a single env-var gives a fully
 //! isolated overlay without touching the user's real caches.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 
 pub fn project_dirs() -> Option<ProjectDirs> {
     ProjectDirs::from("", "", "tku")
+}
+
+/// The directory in an `XDG_*` variable; the XDG spec ignores empty and relative values.
+pub fn xdg_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
 }
 
 fn tku_home() -> Option<PathBuf> {
@@ -45,6 +52,16 @@ pub fn data_dir() -> Option<PathBuf> {
     } else {
         project_dirs().map(|d| d.data_dir().to_path_buf())
     }
+}
+
+/// Create `path` and its missing parents with mode 0700, which the XDG base
+/// directory spec asks for. Existing directories keep their mode.
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
 }
 
 // --- Cache files ---
@@ -84,6 +101,11 @@ pub fn subscription_snapshot_file(tool: &str) -> Option<PathBuf> {
     data_dir().map(|d| d.join(format!("subscription-{tool}.json")))
 }
 
+/// Held while an upgrade of the on-disk data runs. Upgrades take the store lock themselves.
+pub fn migrate_lock_file() -> Option<PathBuf> {
+    data_dir().map(|d| d.join(".migrate.lock"))
+}
+
 // --- Config files ---
 
 pub fn config_file() -> Option<PathBuf> {
@@ -106,17 +128,20 @@ pub fn registry_file(tool: &str) -> Option<PathBuf> {
     accounts_dir(tool).map(|d| d.join("registry.json"))
 }
 
+/// Held by `account exec` while a session runs on the stash beside it.
+pub fn exec_lock_file(tool: &str, name: &str) -> Option<PathBuf> {
+    accounts_dir(tool).map(|d| d.join(format!("{name}.lock")))
+}
+
 // --- Runtime files ---
 
-/// Root for `account exec`'s isolated Claude config dirs and per-account
-/// locks. Prefers `$XDG_RUNTIME_DIR` (tmpfs, cleared at logout) so seeded
-/// credentials don't linger on disk. Falls back to a `$HOME`-based per-user
+/// Root for `account exec`'s isolated Claude config dirs. Prefers
+/// `$XDG_RUNTIME_DIR` (tmpfs, cleared at logout) so seeded credentials don't
+/// linger on disk. Falls back to a `$HOME`-based per-user
 /// dir, never a shared world-writable temp dir like `/tmp`.
 pub fn spawn_dir(tool: &str) -> Option<PathBuf> {
-    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
-        if !rt.is_empty() {
-            return Some(PathBuf::from(rt).join("tku").join("spawn").join(tool));
-        }
+    if let Some(rt) = xdg_dir("XDG_RUNTIME_DIR") {
+        return Some(rt.join("tku").join("spawn").join(tool));
     }
     data_dir().map(|d| d.join("spawn").join(tool))
 }
@@ -168,7 +193,7 @@ const TEST_UNSET: &[&str] = &[
 
 #[cfg(test)]
 impl TestHome {
-    pub(crate) fn set(dir: &std::path::Path) -> Self {
+    pub(crate) fn set(dir: &Path) -> Self {
         let lock = ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

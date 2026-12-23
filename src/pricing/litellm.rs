@@ -1,47 +1,29 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 
+use super::price;
 use crate::cost::ModelPricing;
 
-const LITELLM_URL: &str =
+pub const URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 
-const MAX_RESPONSE_BYTES: u64 = 50 * 1024 * 1024; // 50 MB
-
-pub fn fetch_litellm_json() -> Result<String> {
-    let body = crate::http::agent()
-        .get(LITELLM_URL)
-        .call()?
-        .body_mut()
-        .with_config()
-        .limit(MAX_RESPONSE_BYTES)
-        .read_to_string()?;
-    Ok(body)
-}
-
 pub fn parse_litellm_json(data: &str) -> Result<HashMap<String, ModelPricing>> {
-    let raw: HashMap<String, serde_json::Value> = serde_json::from_str(data)?;
+    // Several keys normalize to one name and the first keeps it, so the order has to be fixed.
+    let raw: BTreeMap<String, serde_json::Value> = serde_json::from_str(data)?;
     let mut map = HashMap::new();
 
     for (key, val) in &raw {
-        let Some(input) = val.get("input_cost_per_token").and_then(|v| v.as_f64()) else {
+        let Some(input) = price(val.get("input_cost_per_token")) else {
             continue;
         };
-        let Some(output) = val.get("output_cost_per_token").and_then(|v| v.as_f64()) else {
+        let Some(output) = price(val.get("output_cost_per_token")) else {
             continue;
         };
 
-        let cache_read = val
-            .get("cache_read_input_token_cost")
-            .and_then(|v| v.as_f64());
-        let cache_creation = val
-            .get("cache_creation_input_token_cost")
-            .and_then(|v| v.as_f64());
-
-        let cache_creation_1h = val
-            .get("cache_creation_input_token_cost_above_1hr")
-            .and_then(|v| v.as_f64());
+        let cache_read = price(val.get("cache_read_input_token_cost"));
+        let cache_creation = price(val.get("cache_creation_input_token_cost"));
+        let cache_creation_1h = price(val.get("cache_creation_input_token_cost_above_1hr"));
 
         let supports_fast_mode = val
             .get("supports_speed")
@@ -115,13 +97,6 @@ fn strip_provider_prefix(key: &str) -> &str {
     for prefix in prefixes {
         if let Some(rest) = key.strip_prefix(prefix) {
             return rest;
-        }
-    }
-
-    // Handle bedrock with region: "bedrock/us-west-2/..."
-    if let Some(rest) = key.strip_prefix("bedrock/") {
-        if let Some(idx) = rest.find('/') {
-            return &rest[idx + 1..];
         }
     }
 

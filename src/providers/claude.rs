@@ -30,18 +30,22 @@ impl ProviderDriver for ClaudeProvider {
     /// `.credentials.json` is excluded on purpose. It holds the live Claude
     /// OAuth token *and* an `mcpOAuth` entry per connected MCP server, so
     /// redacting it would sign you out of Claude Code and every MCP server at
-    /// once. `~/.claude.json` is in scope by contrast: its `mcpServers` blocks
-    /// carry auth headers and `env` values, which are config, not live session
-    /// state.
+    /// once. `~/.claude.json` is report-only: its `mcpServers` blocks carry auth
+    /// headers and `env` values, but a rewrite could break a live MCP config.
+    ///
+    /// An `account exec` dir has the same stores as `~/.claude`, except that its
+    /// `projects/` is a symlink to one of the transcript roots.
     fn scrub_targets(&self) -> Vec<crate::scrub::ScrubTarget> {
         use crate::scrub::ScrubTarget;
 
         let mut out = Vec::new();
+        let mut homes = Vec::new();
         for root in compute_roots() {
-            let Some(home) = root.parent().map(|p| p.to_path_buf()) else {
-                continue;
-            };
+            homes.extend(root.parent().map(|p| p.to_path_buf()));
             out.push(ScrubTarget::any(root, "transcripts"));
+        }
+        homes.extend(subdirs(crate::paths::spawn_dir("claude")));
+        for home in homes {
             out.push(ScrubTarget::jsonl(
                 home.join("history.jsonl"),
                 "prompt-history",
@@ -55,7 +59,10 @@ impl ProviderDriver for ClaudeProvider {
         }
 
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            out.push(ScrubTarget::json(home.join(".claude.json"), "config"));
+            out.push(ScrubTarget::report_only(
+                home.join(".claude.json"),
+                "config",
+            ));
         }
 
         out
@@ -75,31 +82,24 @@ impl ProviderDriver for ClaudeProvider {
         // (sqlite schema bump, bitcode corruption) and re-parsed under a
         // different active account than the one that wrote them.
         //
-        // `live_uuid`, the latest switch entry, is a fallback for records
-        // whose timestamps fall before the earliest switch entry.
-        //
         // Exec'd sessions are the exception: they run concurrently with
         // whatever account is globally active, so the switch log would
         // confidently tag them with the wrong one. Their path carries the
         // account id, which is a strictly stronger signal.
         let registry = crate::accounts::load_registry("claude");
-        let live_uuid = registry.latest_switch().map(|s| s.id.clone());
         let transcripts_base = crate::paths::transcripts_dir("claude");
         discover_and_parse_with(self.name(), files, storage, progress, prune, |path| {
-            let mut records = parse_jsonl_file(path);
+            let mut records = parse_jsonl_file(path)?;
             let from_path = transcripts_base
                 .as_deref()
                 .and_then(|base| account_id_from_transcripts_path(base, path))
                 .map(str::to_string);
             for r in &mut records {
-                r.account_uuid = from_path.clone().or_else(|| {
-                    registry
-                        .account_at(r.timestamp)
-                        .map(|e| e.id.clone())
-                        .or_else(|| live_uuid.clone())
-                });
+                r.account_uuid = from_path
+                    .clone()
+                    .or_else(|| registry.account_at(r.timestamp).map(|e| e.id.clone()));
             }
-            records
+            Some(records)
         });
     }
 }
@@ -128,23 +128,27 @@ fn compute_roots() -> Vec<PathBuf> {
 /// neither the scanner nor the watcher depends on symlink traversal.
 ///
 /// Enumerated by listing the store, never from the registry: `remove_account`
-/// keeps switch-log history on purpose, and the storage prune step drops cached
-/// records for any file no longer walked — a registry-derived list would erase
-/// a removed account's exec spend from every total on the next scan.
+/// keeps switch-log history on purpose, and a registry-derived list would leave
+/// a removed account's unscanned exec sessions out of every total.
 fn spawn_transcript_roots() -> Vec<PathBuf> {
-    let Some(base) = crate::paths::transcripts_dir("claude") else {
+    subdirs(crate::paths::transcripts_dir("claude"))
+        .into_iter()
+        .map(|dir| dir.join("projects"))
+        .collect()
+}
+
+/// The directories in `base`, sorted; symlinks are left out.
+fn subdirs(base: Option<PathBuf>) -> Vec<PathBuf> {
+    let Some(entries) = base.and_then(|base| std::fs::read_dir(base).ok()) else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(&base) else {
-        return Vec::new();
-    };
-    let mut roots: Vec<PathBuf> = entries
+    let mut dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .map(|e| e.path().join("projects"))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
         .collect();
-    roots.sort();
-    roots
+    dirs.sort();
+    dirs
 }
 
 /// The first path component under the transcripts base *is* the account id, so
@@ -160,7 +164,7 @@ fn account_id_from_transcripts_path<'a>(
     }
 }
 
-fn parse_jsonl_file(path: &std::path::Path) -> Vec<UsageRecord> {
+fn parse_jsonl_file(path: &std::path::Path) -> Option<Vec<UsageRecord>> {
     let session_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -169,7 +173,7 @@ fn parse_jsonl_file(path: &std::path::Path) -> Vec<UsageRecord> {
 
     let project = extract_project_from_path(path);
 
-    parse_jsonl_lines(path, "\"type\":", |line: &str| {
+    parse_jsonl_lines(path, |line: &str| {
         // Pre-filter: skip lines that can't contain usage data
         if !line.contains("\"type\":\"assistant\"") && !line.contains("\"type\":\"progress\"") {
             return None;
@@ -391,7 +395,7 @@ mod tests {
     }
 
     /// An account dir belonging to no registry entry still yields a root: a
-    /// removed account keeps its history, and a dropped root would prune it away.
+    /// removed account keeps its history, and its sessions are still scanned.
     #[test]
     fn transcript_roots_come_from_listing_not_the_registry() {
         let home = std::env::temp_dir().join(format!(

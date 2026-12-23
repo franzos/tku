@@ -2,6 +2,6 @@
              (gnu packages rust))
 
 (packages->manifest
- (list rust-1.88
-       (list rust-1.88 "cargo")
+ (list rust-1.89
+       (list rust-1.89 "cargo")
        gcc-toolchain))
