@@ -1,3 +1,41 @@
+## [0.2.1] - 2026-12-23
+
+Upgrade recommended: v0.2.0 trusts a root certificate whose intermediate keys are public, so someone on your network could read the Claude login token. End running `account exec` sessions first; old and new versions don't see each other's lock. Rotate OpenAI and private keys that an earlier `scrub --apply` redacted, parts of them may still be on disk.
+
+### Added
+- `account exec` warns when Anthropic credentials are set in the environment
+- `account list` and `account current` honour `--offline`
+- `failed_files` in the `scrub` JSON output
+
+### Changed
+- Totals drop where a message was counted under two accounts
+- "Today" is the local day in `bar`, `watch` and `plot`
+- `bar` uses about 30% less CPU time
+- `watch` refreshes every 10 seconds by default
+- `sub` counts only the active account and keeps its full history
+- Cached tokens cost the input rate where no cache price exists
+- Codex cached tokens are charged once; `touch` old session files to correct them
+- `account exec` exits with 126, 127 or 128+n, like `env`
+- `scrub --apply` exits with 1 when a file could not be redacted
+- `scrub` reports secrets in `~/.claude.json` but never rewrites it
+- `scrub --export` never overwrites a file
+- Provenance is a `.sigstore.json` bundle from `actions/attest`
+- Building needs Rust 1.89
+
+### Fixed
+- Root certificate with public intermediate keys (CVE-2026-111943)
+- Unreadable or truncated transcripts erased archived records
+- `--prune` deleted records whose source still exists elsewhere
+- A broken config rolled up and compacted history
+- `account use` could overwrite an unsaved login
+- `account exec` lost a rotated token when the terminal closed
+- `scrub` left parts of long or truncated private keys
+- `scrub` missed current OpenAI keys and quoted JSON keys
+- `plot` left out the current hour or day
+- Empty JSON output was not valid JSON
+- A failed price fetch stopped the report despite a cached copy
+- OpenCode reasoning and Gemini thinking tokens were not counted
+
 ## [0.2.0] - 2026-11-04
 
 Reported output tokens and cost go up after this upgrade: earlier versions undercounted subagent replies.
